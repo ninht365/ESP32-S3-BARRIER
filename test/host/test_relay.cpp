@@ -89,6 +89,7 @@ int main() {
     run(7000); CHECK(st(2) == BARRIER_OPENING);
     diActive = [](uint8_t p) { return p == DI4_PIN && ac(); };
     run(30000); CHECK(st(2) == BARRIER_OPEN); // Có DI xác nhận thì giữ OPEN, không nhả
+    CHECK(Relay_BarrierCmd(2, ACTION_OPEN) == BARRIER_CMD_IGNORED);
     CHECK(count("barrier_state\",\"barrier\":2") == 2); // OPENING, OPEN - không nháy
 
     // Đóng từ OPEN: công tắc hành trình còn = 1 thêm 800ms, không được nhảy ngược về OPEN
@@ -202,6 +203,37 @@ int main() {
     Relay_On(5); Wire.failNext = 3; Relay_Off(5);
     run(1100);
     CHECK(Wire.regs[1] == 0x00);
+
+    // I2C lỗi liên tiếp lúc nhả xung rồi sống lại: relay phải được tắt trong 1s
+    for (int fails = 1; fails <= 6; fails++) {
+        CHECK(Relay_BarrierCmd(4, ACTION_OPEN) == BARRIER_CMD_OK);
+        run(399); CHECK(Wire.regs[1] == 0x40);
+        Wire.failNext = fails; run(4000);
+        CHECK(Wire.regs[1] == 0x00);
+        run(6000);
+    }
+
+    // I2C chết hẳn: báo lỗi, giữ nguyên trạng thái, relay không tự bật muộn khi I2C sống lại
+    events.clear();
+    Wire.failNext = 1 << 30;
+    CHECK(Relay_BarrierCmd(4, ACTION_OPEN) == BARRIER_CMD_ERR_RELAY);
+    CHECK(!Relay_On(3) && !Relay_Pulse(3, 400) && !Relay_Off(3));
+    run(3000); CHECK(st(4) == BARRIER_IDLE && events.empty());
+    Wire.failNext = 0; run(2000);
+    CHECK(Wire.regs[1] == 0x00 && Relay_GetState() == 0x00);
+    // Chip vừa reset, chưa tới lượt kiểm tra định kỳ: lệnh mở vẫn phải đóng được relay
+    Wire.regs[1] = Wire.regs[3] = 0xFF;
+    CHECK(Relay_BarrierCmd(4, ACTION_OPEN) == BARRIER_CMD_OK && Wire.regs[3] == 0x00 && Wire.regs[1] == 0x40);
+    run(8000);
+
+    // Kênh thô cũng có interlock: bật chiều này thì tắt chiều kia
+    for (int ch = 1; ch <= 8; ch++) { Relay_On(ch); CHECK((Wire.regs[1] & (Wire.regs[1] >> 1) & 0x55) == 0); }
+    CHECK(Wire.regs[1] == 0xAA);
+    CHECK(Relay_WriteRaw(0x00) && Wire.regs[1] == 0x00);
+    events.clear();
+    Relay_Pulse(1, 400); Relay_Pulse(2, 400);
+    CHECK(Wire.regs[1] == 0x02 && count("\"relay_off\",\"channel\":1") == 1);
+    run(1000); CHECK(Wire.regs[1] == 0x00);
 
     printf(failures ? "%d LOI\n" : "PASS\n", failures);
     return failures != 0;

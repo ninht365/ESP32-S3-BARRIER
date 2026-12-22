@@ -7,6 +7,7 @@ type State = "IDLE" | "OPENING" | "OPEN" | "CLOSING" | "CLOSED";
  *   /__mock?offline=1   ngắt kết nối      /__mock?delay=3000   phản hồi chậm
  *   /__mock?move=2000   như khi không đấu DI: 2 giây báo xong, đã mở 3 giây thì về IDLE (mặc định 4 giây, có DI)
  *   /__mock?empty=1     log và I2C trống  /__mock?otaFail=1    OTA thất bại
+ *   /__mock?relayFail=1 không điều khiển được relay
  */
 export function mockDevice(): Plugin {
   const states: State[] = ["CLOSED", "OPEN", "IDLE", "IDLE"];
@@ -41,6 +42,7 @@ export function mockDevice(): Plugin {
         await new Promise((r) => setTimeout(r, Number(scenario.get("delay") ?? 60)));
 
         if (url.pathname !== "/api/status") logs.push(`${((Date.now() - started) / 1000).toFixed(3)}s [HTTP] ${req.method} ${req.url} HTTP/1.1`);
+        if (scenario.has("relayFail") && /^\/api\/(barrier|relay)$/.test(url.pathname)) return send({ result: "error", error: "Khong dieu khien duoc relay (loi I2C)" }, 503);
         switch (url.pathname) {
           case "/api/status":
             return send({
@@ -66,6 +68,7 @@ export function mockDevice(): Plugin {
             return send({ status: "ok" });
           case "/api/relay": {
             const ch = Number(q.get("ch"));
+            if (q.get("action") !== "off") relays &= ~(1 << ((ch - 1) ^ 1)); // Interlock như mạch thật
             if (q.get("action") === "on") relays |= 1 << (ch - 1);
             else if (q.get("action") === "off") relays &= ~(1 << (ch - 1));
             else pulse(ch, Number(q.get("duration")));

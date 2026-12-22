@@ -58,6 +58,8 @@ static void sendJSON(EthernetClient& client, const String& json, int code = 200)
     sendResponse(client, status, "application/json", json.c_str(), json.length());
 }
 
+static const char RELAY_ERROR[] = "Khong dieu khien duoc relay (loi I2C)";
+
 // Đóng kết nối, chờ 700ms (đủ cho xung mặc định 400ms) rồi tắt relay và khởi động lại
 static void restartDevice(EthernetClient& client, const char* reason) {
     Diag_Log("[SYSTEM] Khoi dong lai: %s", reason);
@@ -246,7 +248,9 @@ static void handleRequest(EthernetClient& client, const String& reqLine, long co
                 sendJSON(client, "{\"result\":\"error\",\"error\":\"id phai tu 1 den 4\"}", 400);
             } else {
                 BarrierResult res = Relay_BarrierCmd(barrier_id, act, (uint16_t)duration);
-                String resStr = (res == BARRIER_CMD_OK)        ? "ok"
+                bool relayFailed = (res == BARRIER_CMD_ERR_RELAY);
+                String resStr = relayFailed                     ? "error"
+                              : (res == BARRIER_CMD_OK)        ? "ok"
                               : (res == BARRIER_CMD_PREEMPTED) ? "preempted"
                               : (res == BARRIER_CMD_IGNORED)   ? "ignored"
                               :                                  "busy";
@@ -254,8 +258,9 @@ static void handleRequest(EthernetClient& client, const String& reqLine, long co
                                 + "\",\"barrier\":" + String(barrier_id)
                                 + ",\"action\":\"" + action
                                 + "\",\"duration_ms\":" + String(duration)
-                                + ",\"current_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(barrier_id))) + "\"}";
-                sendJSON(client, jsonResp);
+                                + ",\"current_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(barrier_id))) + "\""
+                                + (relayFailed ? String(",\"error\":\"") + RELAY_ERROR + "\"}" : String("}"));
+                sendJSON(client, jsonResp, relayFailed ? 503 : 200);
             }
         }
 
@@ -319,7 +324,7 @@ static void handleRequest(EthernetClient& client, const String& reqLine, long co
         if (ip.length() == 0 || gw.length() == 0) {
             sendJSON(client, "{\"status\":\"error\",\"error\":\"Thieu tham so ip hoac gw\"}", 400);
         } else if (!Config_SaveNetwork(ip, gw, sn)) {
-            sendJSON(client, "{\"status\":\"error\",\"error\":\"IP hoac GW khong hop le\"}", 400);
+            sendJSON(client, "{\"status\":\"error\",\"error\":\"IP, gateway hoac subnet khong hop le, hoac gateway khac dai mang\"}", 400);
         } else {
             sendJSON(client, "{\"status\":\"ok\",\"new_ip\":\"" + ip + "\",\"message\":\"Dang khoi dong lai...\"}");
             restartDevice(client, "ap dung IP moi");
@@ -351,9 +356,14 @@ static void handleRequest(EthernetClient& client, const String& reqLine, long co
         bool isAll = (reqLine.indexOf("ch=all")     != -1);
 
         String jsonResp;
+        bool ok = true;
         if (isAll) {
-            for (int i = 1; i <= 8; i++) { if (isOn) Relay_On(i); else Relay_Off(i); }
-            jsonResp = "{\"status\":\"ok\",\"all_action\":\"" + String(isOn ? "on" : "off") + "\"}";
+            if (isOn) {
+                sendJSON(client, "{\"status\":\"error\",\"error\":\"Khong duoc bat relay MO va DONG cung luc\"}", 400);
+                return;
+            }
+            for (int i = 1; i <= 8; i++) ok = Relay_Off(i); // Mỗi lần ghi đủ cả 8 kênh nên chỉ cần lần cuối thành công
+            jsonResp = "{\"status\":\"ok\",\"all_action\":\"off\"}";
         } else {
             String chStr = getParam(reqLine, "ch");
             int ch = chStr.toInt();
@@ -361,15 +371,16 @@ static void handleRequest(EthernetClient& client, const String& reqLine, long co
                 sendJSON(client, "{\"status\":\"error\",\"error\":\"ch phai tu 1 den 8 hoac all\"}", 400);
                 return;
             }
-            if (isOn)       Relay_On(ch);
-            else if (isOff) Relay_Off(ch);
-            else            Relay_Pulse(ch, (uint16_t)duration);
+            if (isOn)       ok = Relay_On(ch);
+            else if (isOff) ok = Relay_Off(ch);
+            else            ok = Relay_Pulse(ch, (uint16_t)duration);
             const char* cmd = isOn ? "on" : (isOff ? "off" : "pulse");
             jsonResp = "{\"status\":\"success\",\"channel\":" + String(ch)
                      + ",\"duration_ms\":" + String(duration)
                      + ",\"command\":\"" + cmd + "\"}";
         }
-        sendJSON(client, jsonResp);
+        if (ok) sendJSON(client, jsonResp);
+        else    sendJSON(client, String("{\"status\":\"error\",\"error\":\"") + RELAY_ERROR + "\"}", 503);
 
     // ==================================================
     // ROUTE: GET /api/i2cscan
@@ -382,9 +393,16 @@ static void handleRequest(EthernetClient& client, const String& reqLine, long co
     // ==================================================
     } else if (reqLine.indexOf("/api/rawwrite") != -1) {
         String valStr = getParam(reqLine, "val");
-        uint8_t rawVal = (valStr.length() > 0) ? (uint8_t)valStr.toInt() : 0xFF;
-        Relay_WriteRaw(rawVal);
-        sendJSON(client, "{\"status\":\"ok\",\"raw_byte\":" + String(rawVal) + "}");
+        int rawVal = valStr.toInt(); // Chữ cũng ra 0 (tắt hết) nên không cần kiểm tra riêng
+        if (valStr.length() == 0 || rawVal < 0 || rawVal > 255) {
+            sendJSON(client, "{\"status\":\"error\",\"error\":\"val phai tu 0 den 255\"}", 400);
+        } else if (rawVal & (rawVal >> 1) & 0x55) { // Bit 0/1, 2/3, 4/5, 6/7 là cặp MỞ/ĐÓNG
+            sendJSON(client, "{\"status\":\"error\",\"error\":\"Khong duoc bat relay MO va DONG cung luc\"}", 400);
+        } else if (!Relay_WriteRaw(rawVal)) {
+            sendJSON(client, String("{\"status\":\"error\",\"error\":\"") + RELAY_ERROR + "\"}", 503);
+        } else {
+            sendJSON(client, "{\"status\":\"ok\",\"raw_byte\":" + String(rawVal) + "}");
+        }
 
     // ==================================================
     // ROUTE: POST /api/ota  (body = raw firmware.bin)

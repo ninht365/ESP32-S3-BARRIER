@@ -30,6 +30,7 @@ typedef enum {
     BARRIER_CMD_PREEMPTED = 2,  // Đã chen ngang thành công
     BARRIER_CMD_ERR_ID    = 3,  // Sai ID barrier (hỗ trợ từ 1 đến 4)
     BARRIER_CMD_IGNORED   = 4,  // Bỏ qua do trùng trạng thái
+    BARRIER_CMD_ERR_RELAY = 5,  // Không bật được relay (lỗi I2C), barrier không chạy
 } BarrierResult;
 
 // ==========================================
@@ -37,9 +38,10 @@ typedef enum {
 // ==========================================
 void Relay_Init();
 void Relay_Loop();                                    // Gọi trong loop() để xử lý pulse timer và DI State Machine
-void Relay_Pulse(uint8_t ch, uint16_t duration_ms);  // Xung kênh ch trong duration_ms ms
-void Relay_On(uint8_t ch);                            // Bật kênh ch giữ nguyên
-void Relay_Off(uint8_t ch);                           // Tắt kênh ch
+// Trả về false nếu ghi I2C lỗi. Bật 1 kênh sẽ tự tắt kênh ngược chiều của cùng barrier.
+bool Relay_Pulse(uint8_t ch, uint16_t duration_ms);  // Xung kênh ch trong duration_ms ms
+bool Relay_On(uint8_t ch);                            // Bật kênh ch giữ nguyên
+bool Relay_Off(uint8_t ch);                           // Tắt kênh ch
 uint8_t Relay_GetState();                             // Trả về byte trạng thái 8 kênh
 bool Relay_GetDI(uint8_t di);                         // DI1..DI8 sau bộ lọc, true = đang có điện áp kích
 
@@ -55,6 +57,6 @@ const char*    Relay_BarrierStateName(BarrierState state);
 // HÀM CHẨN ĐOÁN
 // ==========================================
 String Relay_I2CScan();
-void   Relay_WriteRaw(uint8_t data);
+bool   Relay_WriteRaw(uint8_t data);
 
 #endif // RELAY_CONTROL_H

@@ -80,6 +80,14 @@ static bool writeReg(uint8_t reg, uint8_t data) {
     return Wire.endTransmission() == 0;
 }
 
+static bool readReg(uint8_t reg, uint8_t& data) {
+    Wire.beginTransmission(TCA9554_I2C_ADDR);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0 || Wire.requestFrom((uint8_t)TCA9554_I2C_ADDR, (size_t)1) != 1) return false;
+    data = Wire.read();
+    return true;
+}
+
 // Ghi output (0x01) trước rồi mới bật chế độ OUTPUT (0x03): sau reset, thanh ghi output của
 // TCA9554 là 0xFF nên làm ngược lại sẽ kích thoáng qua cả 8 relay.
 static bool configureTCA9554() {
@@ -109,25 +117,27 @@ static void recoverI2C() {
     setTcaOk(configureTCA9554());
 }
 
-static void writeTCA9554() {
-    if (writeReg(0x01, currentRelayState)) return;
+static bool writeTCA9554() {
+    if (writeReg(0x01, currentRelayState)) return true;
     setTcaOk(false);
     recoverI2C();
+    return tcaOk;
 }
 
-// Brownout/EMI làm TCA9554 reset về 0xFF (toàn bộ INPUT, relay nhả) mà không báo lỗi I2C
+// Brownout/EMI làm TCA9554 reset về 0xFF (toàn bộ INPUT, relay nhả) mà không báo lỗi I2C.
+// Phải so cả thanh ghi output: lệnh tắt relay bị mất do nhiễu sẽ để relay kẹt ON.
 static void checkTCA9554() {
-    Wire.beginTransmission(TCA9554_I2C_ADDR);
-    Wire.write(0x03);
-    if (Wire.endTransmission(false) != 0 || Wire.requestFrom((uint8_t)TCA9554_I2C_ADDR, (size_t)1) != 1) {
+    uint8_t cfg, out;
+    if (!readReg(0x03, cfg) || !readReg(0x01, out)) {
         setTcaOk(false);
         recoverI2C();
         return;
     }
-    uint8_t cfg = Wire.read();
-    if (cfg != 0x00) {
-        Diag_Log("[RELAY] TCA9554 mat cau hinh (0x03 = 0x%02X), cau hinh lai", cfg);
+    if (cfg != 0x00 || out != currentRelayState) {
+        Diag_Log("[RELAY] TCA9554 sai lech (0x03 = 0x%02X, relay = 0x%02X, dung ra 0x%02X), ghi lai", cfg, out, currentRelayState);
         setTcaOk(configureTCA9554());
+    } else {
+        setTcaOk(true);
     }
 }
 
@@ -158,26 +168,37 @@ void Relay_Init() {
 // ==========================================
 // ĐIỀU KHIỂN KÊNH
 // ==========================================
-void Relay_On(uint8_t ch) {
-    if (ch < 1 || ch > 8) return;
+static void endPulse(uint8_t ch);
+
+bool Relay_On(uint8_t ch) {
+    if (ch < 1 || ch > 8) return false;
+
+    // Interlock: không bao giờ để relay MỞ và ĐÓNG của cùng barrier (CH1/2, 3/4, 5/6, 7/8) bật đồng thời
+    uint8_t opposite = ((ch - 1) ^ 1) + 1;
+    if (relayPulsing[opposite - 1])                     endPulse(opposite);
+    else if (currentRelayState & (1 << (opposite - 1))) Relay_Off(opposite);
+
+    checkTCA9554(); // Chip vừa bị reset thì vẫn nhận lệnh ghi nhưng relay không đóng
     relayPulsing[ch - 1] = false;
     currentRelayState |= (1 << (ch - 1));
-    writeTCA9554();
+    if (writeTCA9554()) return true;
+    currentRelayState &= ~(1 << (ch - 1)); // Đã báo lỗi thì không để relay tự bật muộn khi I2C sống lại
+    return false;
 }
 
-void Relay_Off(uint8_t ch) {
-    if (ch < 1 || ch > 8) return;
+bool Relay_Off(uint8_t ch) {
+    if (ch < 1 || ch > 8) return false;
     relayPulsing[ch - 1] = false;
     currentRelayState &= ~(1 << (ch - 1));
-    writeTCA9554();
+    return writeTCA9554();
 }
 
-void Relay_Pulse(uint8_t ch, uint16_t duration_ms) {
-    if (ch < 1 || ch > 8) return;
-    Relay_On(ch);
+bool Relay_Pulse(uint8_t ch, uint16_t duration_ms) {
+    if (!Relay_On(ch)) return false;
     relayPulseStart[ch - 1] = millis();
     relayPulseMs[ch - 1]    = duration_ms;
     relayPulsing[ch - 1]    = true;
+    return true;
 }
 
 uint8_t Relay_GetState() {
@@ -313,12 +334,12 @@ BarrierResult Relay_BarrierCmd(uint8_t barrier_id, BarrierAction action, uint16_
         return BARRIER_CMD_IGNORED;
     }
 
-    uint8_t ch         = isOpen ? b.relayOpenCh  : b.relayCloseCh;
-    uint8_t oppositeCh = isOpen ? b.relayCloseCh : b.relayOpenCh;
-
-    // Interlock: không bao giờ để relay MỞ và ĐÓNG của cùng barrier bật đồng thời
-    if (relayPulsing[oppositeCh - 1])                     endPulse(oppositeCh);
-    else if (currentRelayState & (1 << (oppositeCh - 1))) Relay_Off(oppositeCh);
+    // Pulse lệnh điều khiển nút bấm. Relay không bật được thì giữ nguyên trạng thái barrier.
+    uint8_t ch = isOpen ? b.relayOpenCh : b.relayCloseCh;
+    if (!Relay_Pulse(ch, duration_ms)) {
+        Diag_Log("[BARRIER %d] LOI: khong bat duoc CH%d, lenh %s khong duoc thuc hien", barrier_id, ch, actionName);
+        return BARRIER_CMD_ERR_RELAY;
+    }
 
     b.state            = moving;
     b.direction        = action;
@@ -328,9 +349,6 @@ BarrierResult Relay_BarrierCmd(uint8_t barrier_id, BarrierAction action, uint16_
     b.cmdTime          = millis();
     b.lastDIToggleTime = b.cmdTime;
     b.lastSignalTime   = b.cmdTime;
-
-    // Pulse lệnh điều khiển nút bấm
-    Relay_Pulse(ch, duration_ms);
 
     TcpPush_Broadcast("{\"event\":\"barrier_cmd\",\"barrier\":" + String(barrier_id)
                       + ",\"channel\":" + String(ch)
@@ -392,8 +410,8 @@ String Relay_I2CScan() {
     return result;
 }
 
-void Relay_WriteRaw(uint8_t data) {
+bool Relay_WriteRaw(uint8_t data) {
     currentRelayState = data;
-    writeTCA9554();
     Diag_Log("[RELAY RAW] Ghi 0x%02X vao TCA9554", data);
+    return writeTCA9554();
 }
