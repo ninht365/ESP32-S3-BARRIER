@@ -40,19 +40,32 @@ int main() {
     CHECK(st(1) == BARRIER_IDLE);
     diActive = [](uint8_t) { return false; };
 
-    // Không tải: tự hoàn tất sau 5s, xung relay 400ms
+    // Không tải: tự hoàn tất sau 2s, xung relay 400ms
     events.clear();
     CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK);
     CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_IGNORED);
     run(399); CHECK(Relay_GetState() == 0x01);
     run(1);   CHECK(Relay_GetState() == 0x00);
     CHECK(count("relay_off") == 1);
-    run(4599); CHECK(st(1) == BARRIER_OPENING);
+    run(1599); CHECK(st(1) == BARRIER_OPENING);
     run(1);    CHECK(st(1) == BARRIER_OPEN);
     CHECK(count("\"state\":\"OPEN\"") == 1);
     CHECK(Relay_BarrierCmd(1, ACTION_CLOSE) == BARRIER_CMD_OK);
-    run(4999); CHECK(st(1) == BARRIER_CLOSING);
+    run(1999); CHECK(st(1) == BARRIER_CLOSING);
     run(1);    CHECK(st(1) == BARRIER_CLOSED);
+
+    // Hiện trường không đấu DI: xe nào đến cũng phải mở được, dù không ai gửi lệnh đóng
+    for (int car = 0; car < 5; car++) {
+        events.clear();
+        CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK && Relay_GetState() == 0x01);
+        run(2000); CHECK(st(1) == BARRIER_OPEN);
+        run(2999); CHECK(st(1) == BARRIER_OPEN);
+        run(1);    CHECK(st(1) == BARRIER_IDLE);
+        CHECK(count("barrier_state") == 3); // OPENING, OPEN, IDLE
+        run(car * 60000); CHECK(st(1) == BARRIER_IDLE);
+    }
+    CHECK(Relay_BarrierCmd(1, ACTION_CLOSE) == BARRIER_CMD_OK);
+    run(60000); CHECK(st(1) == BARRIER_CLOSED);
 
     // Đảo chiều giữa xung: relay chiều cũ phải tắt trước, có relay_off, không bật đồng thời
     events.clear();
@@ -75,13 +88,16 @@ int main() {
     diActive = [](uint8_t p) { return p == DI3_PIN && blink(); };
     run(7000); CHECK(st(2) == BARRIER_OPENING);
     diActive = [](uint8_t p) { return p == DI4_PIN && ac(); };
-    run(3000); CHECK(st(2) == BARRIER_OPEN);
+    run(30000); CHECK(st(2) == BARRIER_OPEN); // Có DI xác nhận thì giữ OPEN, không nhả
     CHECK(count("barrier_state\",\"barrier\":2") == 2); // OPENING, OPEN - không nháy
 
     // Đóng từ OPEN: công tắc hành trình còn = 1 thêm 800ms, không được nhảy ngược về OPEN
     events.clear();
     Relay_BarrierCmd(2, ACTION_CLOSE);
     run(800); CHECK(st(2) == BARRIER_CLOSING);
+    // Đèn chạy nháy muộn: có tải thì không được tự báo CLOSED sau 2s
+    diActive = [](uint8_t) { return false; };
+    run(2500); CHECK(st(2) == BARRIER_CLOSING);
     diActive = [](uint8_t p) { return p == DI3_PIN && blink(); };
     run(6000); CHECK(st(2) == BARRIER_CLOSING);
     diActive = [](uint8_t p) { return p == DI3_PIN && ac(); };
@@ -104,6 +120,20 @@ int main() {
     diActive = [](uint8_t) { return false; };
     run(40); CHECK(Relay_GetDI(8));
     run(10); CHECK(!Relay_GetDI(8));
+
+    // Sơ đồ chân hiện trường: barrier N mở bằng CH(2N-1), đóng bằng CH(2N), DI(2N-1) chạy/đóng, DI(2N) mở hoàn toàn
+    static int id;
+    for (id = 1; id <= 4; id++) {
+        diActive = [](uint8_t p) { return p == DI1_PIN + 2 * id - 1; };
+        run(200); CHECK(st(id) == BARRIER_OPEN);
+        CHECK(Relay_BarrierCmd(id, ACTION_CLOSE) == BARRIER_CMD_OK && Relay_GetState() == 1 << (2 * id - 1));
+        diActive = [](uint8_t p) { return p == DI1_PIN + 2 * id - 2; };
+        run(2200); CHECK(st(id) == BARRIER_CLOSED && Relay_GetState() == 0x00);
+        CHECK(Relay_BarrierCmd(id, ACTION_OPEN) == BARRIER_CMD_OK && Relay_GetState() == 1 << (2 * id - 2));
+        run(400);
+    }
+    diActive = [](uint8_t) { return false; };
+    run(6000);
 
     // TCA9554 bị reset về 0xFF: khôi phục cấu hình và đúng relay đang bật
     Relay_On(5);
