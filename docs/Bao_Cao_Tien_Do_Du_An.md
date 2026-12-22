@@ -94,7 +94,7 @@ Hệ thống sử dụng mạng LAN (Cổng RJ45 kết nối qua chip W5500) đ�
 - Tích hợp công cụ chẩn đoán phần cứng: Quét địa chỉ I2C, Test từng kênh Relay đơn lẻ, Cấu hình lại IP tĩnh hệ thống.
 
 <div align="center">
-  <img src="web-ui-tab-3-network-config.png" width="80%">
+  <img src="web-ui-tab-1-barrier-control.png" width="80%">
   <br>
   <i>Hình 4: Giao diện Web UI giám sát và điều khiển Barrier</i>
 </div>

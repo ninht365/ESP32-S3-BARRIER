@@ -17,7 +17,7 @@ flowchart LR
 ```
 
 ### Phương thức tương tác chính:
-1. **Giao diện Web UI 3 Tab (Port 80):** Giúp kỹ thuật viên/người vận hành điều khiển, kiểm tra phần cứng và cấu hình thiết bị trực tiếp trên trình duyệt Web (Chrome, Edge, Firefox) từ PC hoặc điện thoại.
+1. **Giao diện Web UI 4 Tab (Port 80):** Giúp kỹ thuật viên/người vận hành điều khiển, kiểm tra phần cứng và cấu hình thiết bị trực tiếp trên trình duyệt Web (Chrome, Edge, Firefox) từ PC hoặc điện thoại.
 2. **HTTP RESTful API (Port 80):** Cung cấp các Endpoint chuẩn JSON cho phần mềm bãi xe (C#, Python, Java) chủ động phát lệnh điều khiển và truy vấn trạng thái.
 3. **TCP Socket Push Server (Port 8080):** Duy trì kết nối realtime 24/7, tự động đẩy (Push) các sự kiện thay đổi trạng thái barrier/relay về phần mềm trung tâm lập tức mà không cần tốn tài nguyên gọi API liên tục.
 
@@ -30,10 +30,10 @@ Trong quá trình bảo trì hoặc lắp đặt bo mạch thay thế, kỹ thu�
 ### 2.1. Chuẩn bị công cụ
 - Cáp kết nối USB Type-C có tính năng truyền dữ liệu.
 - Máy tính chạy hệ điều hành Windows đã cài sẵn Driver CH340 hoặc CP210x (để nhận diện cổng COM).
-- Gói phần mềm: `Tool_Nap_FW_Barrier_v2.0_4Barrier.zip` (Tải từ mục Releases trên GitHub).
+- Gói công cụ nạp: file `.zip` gửi kèm tài liệu này. **Không dùng lại** `Tool_Nap_FW_Barrier_v2.0_4Barrier.zip` đã tải trước đây, gói đó chứa firmware cũ.
 
 ### 2.2. Quy trình nạp Firmware
-- **Bước 1:** Tải gói `Tool_Nap_FW_Barrier_v2.0_4Barrier.zip` về máy tính và click chuột phải chọn **Extract Here** (Giải nén).
+- **Bước 1:** Chép gói công cụ nạp về máy tính và click chuột phải chọn **Extract Here** (Giải nén).
 - **Bước 2:** Cắm cáp USB Type-C kết nối mạch với máy tính.
 - **Bước 3:** Mở thư mục vừa giải nén, bạn sẽ thấy 2 file chạy tự động (`.bat`). Hãy click đúp chuột chạy file tương ứng với tình trạng thực tế của bo mạch:
 
@@ -49,15 +49,13 @@ Trong quá trình bảo trì hoặc lắp đặt bo mạch thay thế, kỹ thu�
     - *Đặc điểm:* Sau khi nạp xong, mạch sẽ quay về trạng thái xuất xưởng với IP mặc định là `192.168.1.200`. Kỹ thuật viên cần làm lại các bước ở **Mục 3.3** để cấu hình lại mạng.
 - **Bước 4:** Một cửa sổ màu đen (Command Prompt) sẽ hiện ra. Tool sẽ tự động dò tìm cổng COM và bắt đầu nạp. Bạn chỉ cần đợi thanh tiến trình chạy đến 100%.
 - **Bước 5:** Khi màn hình hiện thông báo `[THANH CONG]`, bạn có thể rút cáp USB. Quá trình nạp hoàn tất. Bo mạch đã sẵn sàng hoạt động với phiên bản phần mềm mới nhất.
-
----
-
+- **Bước 6:** Mở Web UI để kiểm tra: bản mới có **4 tab**, trong đó có tab **Cập nhật**. Nếu trang vẫn chỉ có 3 tab thì mạch còn chạy firmware cũ, cần nạp lại.
 
 ### 2.3. Cập nhật Firmware qua mạng LAN (OTA)
 Áp dụng cho mạch đã chạy phiên bản có hỗ trợ OTA. Mạch đang chạy bản cũ hơn phải nạp qua USB một lần theo mục 2.2 (Lựa chọn A).
 
-1. Mở Web UI ➔ Tab **⚙️ Cấu hình** ➔ mục **Cập nhật Firmware qua mạng LAN**.
-2. Chọn file `firmware.bin` (không dùng `bootloader.bin`, `partitions.bin` hay file gộp) ➔ bấm **⬆️ Cập nhật Firmware**.
+1. Mở Web UI ➔ Tab **Cập nhật** ➔ mục **Firmware qua mạng LAN**.
+2. Chọn file `firmware.bin` (không dùng `bootloader.bin`, `partitions.bin` hay file gộp) ➔ bấm **Cập nhật firmware** và xác nhận.
 3. Chờ thanh tiến trình đạt 100%. Mạch tự khởi động lại và trang Web tự tải lại.
 
 Cấu hình IP tĩnh được giữ nguyên. Nếu mất kết nối giữa chừng hoặc file không hợp lệ, mạch tiếp tục chạy phiên bản hiện tại. Trong lúc cập nhật không điều khiển được barrier, chỉ thực hiện khi không có xe qua lại.
@@ -135,7 +133,8 @@ Hệ thống ESP32 đọc tín hiệu phản hồi từ các chân ngõ vào s�
 | **`OPENING` / `CLOSING`** *(Giữ trạng thái đang chạy)* | **`0`** | **`0`** | Giữ nguyên mức `0` liên tục `≥ 2s` (không đảo) | Đang di chuyển chưa tới bệ. Giữ nguyên trạng thái `OPENING` hoặc `CLOSING` trước đó (không có trạng thái Dừng lửng). |
 
 **Các quy tắc thời gian bổ sung:**
-- **Không có tín hiệu DI (test không tải hoặc đứt dây DI):** nếu sau **5 giây** kể từ lệnh mà không DI nào có tín hiệu, hệ thống tự chuyển `OPENING` ➔ `OPEN` hoặc `CLOSING` ➔ `CLOSED`.
+- **Không có tín hiệu DI (test không tải hoặc đứt dây DI):** nếu sau **2 giây** kể từ lệnh mà không DI nào có tín hiệu, hệ thống tự chuyển `OPENING` ➔ `OPEN` hoặc `CLOSING` ➔ `CLOSED`. Barrier đã có tín hiệu DI ở lượt chạy trước thì chờ **5 giây**, để đèn báo chạy nháy muộn không bị hiểu thành đã chạy xong.
+- **Tự nhả trạng thái khi không có DI:** `OPEN` suy đoán chỉ giữ thêm **3 giây** rồi về `IDLE` (nhãn **Chờ lệnh**). Lý do: vòng từ có thể đã hạ cần mà mạch không biết, giữ `OPEN` mãi thì lệnh mở cho xe sau bị bỏ qua. Phần mềm bãi xe **không cần** gửi `close` để mở được cho xe kế tiếp, chỉ cần các lệnh `open` cách nhau từ 5 giây. Khi có DI xác nhận, `OPEN` được giữ cho tới khi cần rời vị trí mở.
 - **Lệnh đóng khi đang `OPEN`:** tín hiệu mở hoàn toàn được bỏ qua tối đa **1,2 giây** để cần kịp rời công tắc hành trình. Quá thời gian này mà cần chưa rời, trạng thái trở lại `OPEN`.
 - **Lọc nhiễu:** tín hiệu DI được lọc khoảng **45 ms** để chống nhiễu và khe hở của nguồn 24V AC 50Hz.
 
@@ -147,70 +146,83 @@ Hệ thống ESP32 đọc tín hiệu phản hồi từ các chân ngõ vào s�
 
 ---
 
-## 5. HƯỚNG DẪN SỬ DỤNG GIAO DIỆN WEB UI (3 TAB)
+## 5. HƯỚNG DẪN SỬ DỤNG GIAO DIỆN WEB UI (4 TAB)
 
+Trên máy tính, các tab nằm ở thanh bên trái (bấm **☰** để mở rộng, bấm lần nữa để thu gọn). Trên điện thoại, các tab nằm ở thanh dưới đáy màn hình. Bấm vào **Trực tuyến / Mất kết nối** để xem IP, thời gian hoạt động, số TCP client và lý do reset gần nhất.
 
-### 5.1. Tab 1: 🚧 Điều khiển Barrier (Barrier Control)
+### 5.1. Tab 1: Điều khiển
 
 Tab chuyên dụng cho thao tác vận hành hàng ngày:
 
 <p align="center">
-  <img src="web-ui-tab-1-barrier-control.png" alt="Tab điều khiển chính"><br>
-  <em>Hình 1: Tab điều khiển chính.</em>
+  <img src="web-ui-tab-1-barrier-control.png" alt="Tab điều khiển"><br>
+  <em>Hình 1: Tab Điều khiển.</em>
 </p>
 
-- **Bảng thông tin 4 Barrier (Barrier 1: Ô tô 1, Barrier 2: Xe máy 1, Barrier 3: Xe máy 2, Barrier 4: Dự phòng):**
-  - **Nhãn trạng thái (State Badge):** Hiển thị trạng thái tức thì theo màu sắc:
-    - <span style="color:#94a3b8;font-weight:bold">IDLE / UNKNOWN</span>: Rảnh, sẵn sàng nhận lệnh.
-    - <span style="color:#6ee7b7;font-weight:bold">OPENING / OPEN</span>: Barrier đang mở hoặc đã mở hoàn toàn.
-    - <span style="color:#fca5a5;font-weight:bold">CLOSING / CLOSED</span>: Barrier đang đóng hoặc đã đóng hoàn toàn.
-- **2 Nút lệnh điều khiển chính cho từng Barrier:**
-  - **🔓 MỞ (OPEN):** Kích rơ-le Mở (CH1 cho Ô tô 1, CH3 cho Xe máy 1, CH5 cho Xe máy 2, CH7 cho Dự phòng).
-  - **🔒 ĐÓNG (CLOSE):** Kích rơ-le Đóng (CH2 cho Ô tô 1, CH4 cho Xe máy 1, CH6 cho Xe máy 2, CH8 cho Dự phòng).
-- **Cơ chế Khóa UI thông minh:**
-  - Để tránh người dùng bấm nhầm hoặc spam nút, khi Barrier ở trạng thái nào thì nút tương ứng sẽ tự động bị mờ và khóa cấm bấm (`disabled`).
-  - **Cảnh báo đứt mạng:** Nếu dây mạng bị rút hoặc đứt kết nối, một Banner đỏ rực sẽ hiện lên: `⚠️ MẤT KẾT NỐI MẠNG — ĐÃ KHÓA TOÀN BỘ THAO TÁC`, đảm bảo an toàn tuyệt đối.
-- **Khung Nhật ký (Log Box):** Hiển thị chi tiết 40 sự kiện gần nhất (Thời gian, tên lệnh, phản hồi thành công/thất bại).
+- **Tên barrier:** mặc định là Barrier 1: Ô tô 1, Barrier 2: Xe máy 1, Barrier 3: Xe máy 2, Barrier 4: Dự phòng. Đổi được trong tab Cài đặt, hình xe trên thẻ đổi theo tên. Đổi tên không làm đổi `id` và kênh relay.
+- **Nhãn trạng thái của 4 Barrier:**
 
-### 5.2. Tab 2: 🔧 Kiểm tra Phần cứng (Hardware Test)
+| Nhãn trên Web UI | Màu | Giá trị trong API |
+|---|---|---|
+| Chờ lệnh | Xám | `IDLE` |
+| Đang mở | Vàng | `OPENING` |
+| Đã mở | Xanh lá | `OPEN` |
+| Đang đóng | Vàng | `CLOSING` |
+| Đã đóng | Đỏ | `CLOSED` |
+| Không rõ | Xám | Mất kết nối tới thiết bị |
 
-Tab dành cho kỹ thuật viên kiểm tra độc lập các rơ-le và đường truyền I2C:
+- **Hình cần barrier:** Nâng/hạ theo trạng thái ở trên, chỉ là minh hoạ, không phải góc cần thực tế. Cần trên hình luôn đi hết hành trình trong khoảng 4 giây, có thể lệch với nhãn trạng thái; hãy căn cứ vào nhãn. Cần mờ nghĩa là chưa biết vị trí hoặc mất kết nối.
+- **2 nút lệnh cho từng Barrier:**
+  - **Mở:** Kích rơ-le Mở (CH1 cho Ô tô 1, CH3 cho Xe máy 1, CH5 cho Xe máy 2, CH7 cho Dự phòng).
+  - **Đóng:** Kích rơ-le Đóng (CH2 cho Ô tô 1, CH4 cho Xe máy 1, CH6 cho Xe máy 2, CH8 cho Dự phòng).
+- **Thanh gạt:** Có thể đổi 2 nút thành thanh gạt trong tab Cài đặt. Gạt sang phải (nền xanh lá) là mở, sang trái là đóng. Khi chưa biết vị trí, núm nằm giữa: bấm bên trái để đóng, bên phải để mở.
+- **Khóa nút chống bấm nhầm** (áp dụng cho cả thanh gạt):
+  - Barrier đang chạy thì cả 2 nút bị khóa. Barrier đã mở thì khóa nút Mở, đã đóng thì khóa nút Đóng.
+  - **Mất kết nối:** Hiện cảnh báo đỏ và khóa toàn bộ thao tác cho tới khi có kết nối lại.
+- **Nhật ký thao tác:** 40 sự kiện gần nhất của phiên làm việc trên trình duyệt.
+
+### 5.2. Tab 2: Phần cứng
+
+Tab dành cho kỹ thuật viên kiểm tra độc lập các rơ-le, ngõ vào và đường truyền I2C:
 
 <p align="center">
-  <img src="web-ui-tab-2-hardware-test.png" alt="Tab kiểm tra phần cứng"><br>
-  <em>Hình 2: Tab kiểm tra phần cứng.</em>
+  <img src="web-ui-tab-2-hardware-test.png" alt="Tab phần cứng"><br>
+  <em>Hình 2: Tab Phần cứng.</em>
 </p>
 
-1. **Chẩn đoán I2C Bus (`▶ Bắt đầu quét`):**
-   - Tự động quét và phát hiện chip mở rộng I/O **TCA9554** tại địa chỉ `0x20` (hoặc các chân SDA/SCL trên bo mạch).
-2. **Kiểm tra 8 Kênh Relay độc lập (CH1 ➔ CH8):**
-   - **XUNG (Pulse):** Kích relay bật trong thời gian cài đặt (từ 100ms ➔ 2000ms) rồi tự động tắt.
-   - **BẬT (ON):** Bật cố định rơ-le.
-   - **TẮT (OFF):** Tắt rơ-le.
-   - Đèn LED màu xanh chỉ thị trạng thái thực tế của từng rơ-le theo thời gian thực.
-3. **Trạng thái 8 ngõ vào DI (DI1 ➔ DI8):** Hiển thị mức `0` / `1` sau bộ lọc, cập nhật mỗi 0,5 giây khi đang mở tab này.
+Mỗi hàng gồm 2 relay và 2 ngõ vào DI của cùng một barrier, bấm relay là thấy ngay tín hiệu phản hồi. Các kênh hiển thị là của mạch có IP ghi ở đầu trang.
 
-### 5.3. Tab 3: ⚙️ Cấu hình Mạng & Hệ thống (Network Config)
+1. **8 kênh relay (CH1 ➔ CH8):**
+   - **Xung:** Bật relay trong thời gian cài đặt (từ 100ms ➔ 2000ms) rồi tự động tắt.
+   - **Công tắc:** Giữ rơ-le bật hoặc tắt cố định. Công tắc xanh nghĩa là rơ-le đang bật thực tế.
+2. **8 ngõ vào DI (DI1 ➔ DI8):** Hiển thị mức `0` / `1` sau bộ lọc (ô xanh là có tín hiệu), cập nhật mỗi 0,5 giây khi đang mở tab này.
+3. **Quét I2C:** Phát hiện chip mở rộng I/O **TCA9554** tại địa chỉ `0x20`.
 
-Tab cho phép thay đổi thông số mạng tĩnh và lưu cố định vào bộ nhớ NVS (không bị mất khi tắt điện):
+### 5.3. Tab 3: Cập nhật
 
 <p align="center">
-  <img src="web-ui-tab-3-network-config.png" alt="Tab cấu hình địa chỉ IP"><br>
-  <em>Hình 3: Tab cấu hình địa chỉ IP.</em>
+  <img src="web-ui-tab-3-update.png" alt="Tab cập nhật"><br>
+  <em>Hình 3: Tab Cập nhật.</em>
 </p>
 
-1. **Thay đổi Địa chỉ IP tĩnh:**
-   - **Địa chỉ IP (ESP32):** Nhập IP mới (Ví dụ: `192.168.1.150` hoặc `10.0.0.200`).
-   - **Default Gateway:** Nhập Gateway tương ứng (Ví dụ: `192.168.1.1` hoặc `10.0.0.1`).
-   - **Subnet Mask:** Nhập Subnet (Mặc định `255.255.255.0`).
-2. **Quy trình Lưu & Tự động Khởi động lại:**
-   - Bấm nút **`💾 Lưu & Khởi động lại`**.
-   - ESP32 lưu thông số vào NVS và khởi động lại sau 500ms.
-   - Trang Web tự động hiện hộp thoại đếm ngược **5 giây** và chuyển hướng trình duyệt sang địa chỉ IP mới.
-3. **Giám sát TCP Push Server (Port 8080):**
-   - Hiển thị địa chỉ TCP Socket (`<IP_ESP32>:8080`) và số lượng Client (Phần mềm bãi xe) đang kết nối trực tiếp.
-4. **Cập nhật Firmware qua mạng LAN:** Xem mục 2.3.
-5. **Chẩn đoán từ xa:** Xem lý do reset gần nhất, xem log thiết bị và khởi động lại mạch từ xa.
+1. **Firmware qua mạng LAN:** Xem mục 2.3.
+2. **Bảo trì:** Xem lý do reset gần nhất, xem log thiết bị và khởi động lại mạch từ xa.
+
+### 5.4. Tab 4: Cài đặt
+
+<p align="center">
+  <img src="web-ui-tab-4-settings.png" alt="Tab cài đặt"><br>
+  <em>Hình 4: Tab Cài đặt.</em>
+</p>
+
+1. **Địa chỉ mạng:** Lưu cố định vào bộ nhớ NVS (không bị mất khi tắt điện).
+   - **Địa chỉ IP:** Nhập IP mới (Ví dụ: `192.168.1.150` hoặc `10.0.0.200`).
+   - **Default gateway:** Nhập Gateway tương ứng (Ví dụ: `192.168.1.1` hoặc `10.0.0.1`).
+   - **Subnet mask:** Mặc định `255.255.255.0`.
+   - Bấm **Lưu và khởi động lại**. Trang Web đếm ngược **5 giây** rồi chuyển sang địa chỉ IP mới.
+2. **Tên barrier:** Tối đa 20 ký tự, không dùng dấu `"` và `\`. Tên lưu trong bộ nhớ của mạch nên máy nào mở trang cũng thấy, không cần khởi động lại. Để trống là về tên mặc định.
+3. **Giao diện:** Chọn màu Sáng / Tối / Theo máy và kiểu điều khiển barrier (Nút Mở / Đóng hoặc Thanh gạt). Cài đặt này lưu riêng trên từng trình duyệt, đổi IP thiết bị thì phải chọn lại.
+4. **TCP Push:** Địa chỉ TCP Socket (`<IP_ESP32>:8080`) để phần mềm bãi xe kết nối.
 
 ---
 
@@ -298,11 +310,16 @@ Dành cho nhà phát triển phần mềm bãi xe / Camera AI gửi lệnh đi�
   "barrier_2_state": "CLOSED",
   "barrier_3_state": "OPENING",
   "barrier_4_state": "OPENING",
+  "barrier_1_name": "",
+  "barrier_2_name": "",
+  "barrier_3_name": "",
+  "barrier_4_name": "Ô tô 2",
   "reset_reason": "POWERON"
 }
 ```
 
 *   `di1`–`di8`: mức tín hiệu sau bộ lọc (`1` = có điện áp kích).
+*   `barrier_1_name`–`barrier_4_name`: tên đã đặt trong tab Cài đặt, chuỗi rỗng nếu đang dùng tên mặc định.
 *   `reset_reason`: lý do khởi động lại gần nhất: `POWERON` (cấp nguồn), `SOFTWARE` (đổi IP, OTA, reboot từ xa), `TASK_WDT` / `INT_WDT` / `WDT` (watchdog), `PANIC` (lỗi phần mềm), `BROWNOUT` (sụt nguồn), `EXTERNAL`, `USB`, `UNKNOWN`.
 
 ### 6.3. Điều khiển Kênh Relay Thô (Raw Relay Control)
@@ -315,8 +332,9 @@ Dành cho nhà phát triển phần mềm bãi xe / Camera AI gửi lệnh đi�
 `GET http://192.168.1.200/api/relay?ch=3&action=on`
 
 
-### 6.4. Đổi IP qua API
-*   **Endpoint:** `GET /api/config/setip?ip=192.168.1.150&gw=192.168.1.1&sn=255.255.255.0`
+### 6.4. Đổi IP và tên barrier qua API
+*   **Đổi IP:** `GET /api/config/setip?ip=192.168.1.150&gw=192.168.1.1&sn=255.255.255.0`
+*   **Đổi tên:** `GET /api/config/setname?id=4&name=%C3%94%20t%C3%B4%202`. `name` mã hoá URL, tối đa 60 byte UTF-8, không chứa `"` và `\`; để trống là về tên mặc định. Sai thì trả mã `400`. Có hiệu lực ngay, không khởi động lại.
 
 ### 6.5. Cập nhật Firmware (OTA)
 *   **Endpoint:** `POST /api/ota`
@@ -370,7 +388,7 @@ Dành cho kỹ thuật viên muốn kiểm tra nhanh việc nhận bản tin s�
 
 <p align="center">
   <img src="putty-cau-hinh-tcp-socket.png" alt="Cấu hình kết nối TCP Socket trên PuTTY"><br>
-  <em>Hình 4: Cấu hình kết nối TCP Socket (Port 8080) trên PuTTY.</em>
+  <em>Hình 5: Cấu hình kết nối TCP Socket (Port 8080) trên PuTTY.</em>
 </p>
 
 **Bước 3:** Nhấn nút **Open** ở góc dưới để bắt đầu kết nối.
@@ -381,7 +399,7 @@ Dành cho kỹ thuật viên muốn kiểm tra nhanh việc nhận bản tin s�
 
 <p align="center">
   <img src="putty-nhan-ban-tin-json.png" alt="Nhận bản tin sự kiện JSON thời gian thực trên PuTTY"><br>
-  <em>Hình 5: Nhận bản tin sự kiện JSON thời gian thực trên PuTTY.</em>
+  <em>Hình 6: Nhận bản tin sự kiện JSON thời gian thực trên PuTTY.</em>
 </p>
 
 ### 7.2. Bản tin khi vừa kết nối thành công (Welcome message):
@@ -408,11 +426,11 @@ Dành cho kỹ thuật viên muốn kiểm tra nhanh việc nhận bản tin s�
 |---|---|---|
 | Không gõ được `http://192.168.1.200` trên máy tính | • Cáp mạng bị lỏng.<br>• Máy tính chưa đặt IP dải `192.168.1.x`. | • Kiểm tra đèn LED cổng RJ45 sáng/chớp.<br>• Làm theo mục 3.3 để đặt IP máy tính thành `192.168.1.100`. |
 | Báo lỗi `Request Timed Out` khi ping | • Khác dải IP Subnet.<br>• ESP32 chưa cấp nguồn. | • Đặt lại Subnet Mask `255.255.255.0`.<br>• Kiểm tra nguồn DC cấp cho ESP32. |
-| Đèn Web UI hiện `OFFLINE` màu đỏ | • Dứt dây mạng LAN.<br>• ESP32 đang khởi động lại. | • Kiểm tra lại dây cáp LAN.<br>• Chờ 5 giây rồi tải lại trang (`Ctrl + F5`). |
+| Web UI báo **Mất kết nối** | • Dứt dây mạng LAN.<br>• ESP32 đang khởi động lại. | • Kiểm tra lại dây cáp LAN.<br>• Chờ 5 giây rồi tải lại trang (`Ctrl + F5`). |
 | Đổi IP xong bị mất kết nối Web | Máy tính chưa đổi dải IP theo IP mới của ESP32. | Đổi IP tĩnh máy tính sang cùng dải với IP mới (Ví dụ đổi ESP32 thành `10.0.0.200` thì đổi máy tính thành `10.0.0.100`). |
 | Không vào được Web ngay sau khi cập nhật Firmware | Địa chỉ MAC của mạch thay đổi khi lên phiên bản mới, máy tính còn nhớ MAC cũ. | Mở CMD bằng quyền Administrator, chạy `arp -d *` rồi thử lại. |
-| Mạch tự khởi động lại | Watchdog, sụt nguồn hoặc nhiễu. | Xem **Lý do reset gần nhất** ở Tab Cấu hình (`reset_reason` trong `/api/status`). `BROWNOUT`: kiểm tra nguồn cấp. |
-| Quên địa chỉ IP đã lưu trong NVS | Không nhớ IP tĩnh đã cài. | Nạp lại firmware hoặc chạy lệnh xóa NVS: `pio run -t erase` để ESP32 quay về `192.168.1.200`. |
+| Mạch tự khởi động lại | Watchdog, sụt nguồn hoặc nhiễu. | Xem **Lý do reset gần nhất** ở Tab Cập nhật (`reset_reason` trong `/api/status`). `BROWNOUT`: kiểm tra nguồn cấp. |
+| Quên địa chỉ IP đã lưu trong NVS | Không nhớ IP tĩnh đã cài. | Chạy `2_Nap_Mach_Moi.bat` (mục 2.2, Lựa chọn B) để xóa cấu hình và đưa mạch về `192.168.1.200`. Tên barrier đã đặt cũng bị xóa. |
 
 ---
 *Tài liệu hướng dẫn bàn giao hệ thống điều khiển Barrier ESP32-S3.*
