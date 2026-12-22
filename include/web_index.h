@@ -52,7 +52,7 @@ body{background:var(--bg);color:var(--text);padding:12px;min-height:100vh}
 .state-STOPPED{background:#f59e0b;color:#fff}
 @keyframes pulse-glow{0%,100%{box-shadow:0 0 0 0 rgba(255,255,255,0);}50%{box-shadow:0 0 8px 3px rgba(255,255,255,.2)}}
 
-.barrier-btns{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+.barrier-btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .b-btn{padding:15px 4px;border:none;border-radius:10px;color:#fff;font-size:.85rem;font-weight:bold;cursor:pointer;transition:all .2s;display:flex;flex-direction:column;align-items:center;gap:5px;box-shadow:0 4px 12px rgba(0,0,0,.3)}
 .b-btn:hover{transform:translateY(-2px);filter:brightness(1.15)}
 .b-btn:active{transform:translateY(0);filter:brightness(.9)}
@@ -119,7 +119,7 @@ body{background:var(--bg);color:var(--text);padding:12px;min-height:100vh}
 
 <div class="hdr">
   <h1>⚡ BARRIER CONTROL SYSTEM</h1>
-  <p>ESP32-S3 | Dual Barrier | DI Feedback</p>
+  <p>ESP32-S3 | 4 Barriers | DI Feedback</p>
 </div>
 
 <!-- Status bar -->
@@ -231,6 +231,11 @@ body{background:var(--bg);color:var(--text);padding:12px;min-height:100vh}
     </div>
     <div class="ch-grid" id="ch-grid"></div>
   </div>
+
+  <div class="hw-section">
+    <h3>📥 Trạng thái 8 ngõ vào DI (realtime)</h3>
+    <div class="ch-grid" id="di-grid"></div>
+  </div>
 </div>
 
 <!-- ===== TAB 3: NETWORK CONFIG ===== -->
@@ -271,6 +276,25 @@ body{background:var(--bg);color:var(--text);padding:12px;min-height:100vh}
       <code style="color:#a5f3fc">relay_off</code>, <code style="color:#a5f3fc">barrier_rejected</code>
     </p>
   </div>
+
+  <div class="cfg-card">
+    <h3>⬆️ Cập nhật Firmware qua mạng LAN</h3>
+    <div class="form-row">
+      <label for="ota-file">Chọn file firmware.bin (giữ nguyên cấu hình IP tĩnh)</label>
+      <input type="file" id="ota-file" accept=".bin">
+    </div>
+    <button class="save-btn" id="ota-btn" onclick="otaUpload()">⬆️ Cập nhật Firmware</button>
+    <progress id="ota-bar" max="100" value="0" aria-label="Tiến trình cập nhật" style="display:none;width:100%;margin-top:10px"></progress>
+    <div id="ota-msg" role="status" style="font-size:.82rem;margin-top:8px"></div>
+  </div>
+
+  <div class="cfg-card">
+    <h3>🩺 Chẩn đoán từ xa</h3>
+    <p style="font-size:.82rem;color:var(--muted);margin-bottom:10px">Lý do reset gần nhất: <strong id="reset-reason" style="color:#60a5fa">--</strong></p>
+    <button class="scan-btn" onclick="loadLogs()">📄 Xem log</button>
+    <button class="scan-btn" style="background:#b91c1c" onclick="doReboot()">🔄 Khởi động lại</button>
+    <div class="scan-result" id="dev-log" style="max-height:300px;overflow:auto">Bấm "Xem log" để tải log từ thiết bị...</div>
+  </div>
 </div>
 
 </div><!-- .wrap -->
@@ -296,6 +320,7 @@ function addLog(msg, type='info', boxId='log-ctrl') {
 
 let isRequestInFlight = false;
 let networkLost = false;
+let otaBusy = false;
 
 function updateButtonStates(id, st) {
   const lockAll = isRequestInFlight || networkLost;
@@ -320,6 +345,7 @@ function handleNetworkLoss(msg) {
 
 // =================== STATUS UPDATE ===================
 async function updateStatus() {
+  if (otaBusy) return;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 1800);
   try {
@@ -376,6 +402,13 @@ async function updateStatus() {
       dot.className  = 'ch-dot' + (on?' on':'');
       card.className = 'ch-card' + (on?' active':'');
     }
+
+    for (let i=1;i<=8;i++) {
+      document.getElementById('dot-di'+i).className  = 'ch-dot' + (d['di'+i]?' on':'');
+      document.getElementById('card-di'+i).className = 'ch-card' + (d['di'+i]?' active':'');
+      document.getElementById('val-di'+i).innerText  = d['di'+i];
+    }
+    document.getElementById('reset-reason').innerText = d.reset_reason || '--';
 
     // Config tab: pre-fill IP, GW, Subnet fields if not edited yet
     const elIp = document.getElementById('cfg-ip');
@@ -438,6 +471,15 @@ for (let i=1;i<=8;i++) {
       <button class="ch-btn on"    onclick="hwOn(${i})">BẬT</button>
       <button class="ch-btn off"   onclick="hwOff(${i})">TẮT</button>
     </div>
+  </div>`;
+}
+
+const DI_ROLE = ['Chạy/Đóng', 'Mở hoàn toàn'];
+for (let i=1;i<=8;i++) {
+  document.getElementById('di-grid').innerHTML += `
+  <div class="ch-card" id="card-di${i}">
+    <div class="ch-dot" id="dot-di${i}"></div>
+    <div class="ch-label"><strong>DI${i} = <span id="val-di${i}">-</span></strong><br>B${Math.ceil(i/2)} ${DI_ROLE[(i-1)%2]}</div>
   </div>`;
 }
 
@@ -564,8 +606,75 @@ async function saveConfig() {
   } catch(e) { alert('Không thể kết nối ESP32!'); }
 }
 
+// =================== OTA / REBOOT / LOGS ===================
+function waitAndReload(msg) {
+  otaBusy = true;
+  let cnt = 12;
+  const el = document.getElementById('ota-msg');
+  const timer = setInterval(() => {
+    el.innerText = msg + ' Tải lại trang sau ' + cnt + 's...';
+    if (cnt-- <= 0) { clearInterval(timer); location.reload(); }
+  }, 1000);
+}
+
+async function otaUpload() {
+  const file = document.getElementById('ota-file').files[0];
+  const msg  = document.getElementById('ota-msg');
+  const bar  = document.getElementById('ota-bar');
+  const btn  = document.getElementById('ota-btn');
+  if (otaBusy) return;
+  if (!file) { msg.innerText = '⚠ Chưa chọn file .bin'; return; }
+
+  // Kiểm tra giống thiết bị để báo lỗi rõ ràng trước khi tải lên: magic, chip ESP32-S3, app descriptor
+  const h = new DataView(await file.slice(0, 36).arrayBuffer());
+  if (h.byteLength < 36 || h.getUint8(0) !== 0xE9 || h.getUint16(12, true) !== 9 || h.getUint32(32, true) !== 0xABCD5432) {
+    msg.innerText = '❌ File không phải firmware.bin của ESP32-S3';
+    return;
+  }
+  if (!confirm('Cập nhật firmware từ "' + file.name + '"?\nThiết bị sẽ khởi động lại, không điều khiển được barrier trong khoảng 30 giây.')) return;
+
+  otaBusy = true;
+  btn.disabled = true;
+  bar.style.display = 'block';
+  const fail = text => { otaBusy = false; btn.disabled = false; msg.innerText = '❌ ' + text; };
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/ota');
+  xhr.upload.onprogress = e => {
+    bar.value = e.loaded / e.total * 100;
+    msg.innerText = 'Đang tải lên ' + Math.round(bar.value) + '%';
+  };
+  xhr.onload = () => {
+    let d = {};
+    try { d = JSON.parse(xhr.responseText); } catch(e) {}
+    if (d.status === 'ok') waitAndReload('✅ Cập nhật thành công!');
+    else fail('Cập nhật thất bại: ' + (d.error || 'HTTP ' + xhr.status));
+  };
+  xhr.onerror = () => fail('Mất kết nối khi tải lên. Bấm "Xem log" để xem nguyên nhân.');
+  xhr.send(file);
+}
+
+async function doReboot() {
+  if (otaBusy || !confirm('Khởi động lại thiết bị?')) return;
+  try {
+    await fetch('/api/reboot', { method: 'POST' });
+    waitAndReload('🔄 Đang khởi động lại.');
+  } catch(e) { document.getElementById('dev-log').innerText = 'Không gửi được lệnh: ' + e.message; }
+}
+
+async function loadLogs() {
+  if (otaBusy) return;
+  const box = document.getElementById('dev-log');
+  try {
+    box.innerText = await (await fetch('/api/logs')).text();
+    box.scrollTop = box.scrollHeight;
+  } catch(e) { box.innerText = 'Lỗi: ' + e.message; }
+}
+
 // =================== INIT ===================
 setInterval(updateStatus, 2000);
+// Tab HW Test cần DI gần realtime hơn
+setInterval(() => { if (document.getElementById('pane-hw').classList.contains('active')) updateStatus(); }, 500);
 updateStatus();
 </script>
 </body>

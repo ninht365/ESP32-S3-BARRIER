@@ -1,4 +1,5 @@
 #include "config_manager.h"
+#include "diag.h"
 
 static Preferences prefs;
 static IPAddress storedIP(192, 168, 1, 200);
@@ -17,7 +18,7 @@ void Config_Init() {
     if (!storedGW.fromString(gw)) storedGW = IPAddress(192, 168, 1,   1);
     if (!storedSN.fromString(sn)) storedSN = IPAddress(255, 255, 255, 0);
 
-    Serial.printf("[CONFIG] Doc NVS: IP=%s GW=%s SN=%s\n",
+    Diag_Log("[CONFIG] Doc NVS: IP=%s GW=%s SN=%s",
                   storedIP.toString().c_str(),
                   storedGW.toString().c_str(),
                   storedSN.toString().c_str());
@@ -29,9 +30,9 @@ IPAddress Config_GetSubnet()  { return storedSN; }
 
 bool Config_SaveNetwork(const String& ip, const String& gateway, const String& subnet) {
     IPAddress testIP, testGW, testSN;
-    if (!testIP.fromString(ip))      { Serial.println("[CONFIG] IP khong hop le: " + ip);      return false; }
-    if (!testGW.fromString(gateway)) { Serial.println("[CONFIG] GW khong hop le: " + gateway); return false; }
-    if (!testSN.fromString(subnet))  { Serial.println("[CONFIG] SN khong hop le: " + subnet);  return false; }
+    if (!testIP.fromString(ip))      { Diag_Log("[CONFIG] IP khong hop le: %s", ip.c_str());      return false; }
+    if (!testGW.fromString(gateway)) { Diag_Log("[CONFIG] GW khong hop le: %s", gateway.c_str()); return false; }
+    if (!testSN.fromString(subnet))  { Diag_Log("[CONFIG] SN khong hop le: %s", subnet.c_str());  return false; }
 
     prefs.begin("netcfg", false); // read-write
     prefs.putString("ip", ip);
@@ -42,7 +43,7 @@ bool Config_SaveNetwork(const String& ip, const String& gateway, const String& s
     storedIP = testIP;
     storedGW = testGW;
     storedSN = testSN;
-    Serial.printf("[CONFIG] Da luu: IP=%s GW=%s SN=%s\n", ip.c_str(), gateway.c_str(), subnet.c_str());
+    Diag_Log("[CONFIG] Da luu: IP=%s GW=%s SN=%s", ip.c_str(), gateway.c_str(), subnet.c_str());
     return true;
 }
 

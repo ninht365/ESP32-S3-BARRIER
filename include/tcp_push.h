@@ -10,7 +10,10 @@
 // Khởi tạo TCP Push Server trên port 8080
 void TcpPush_Init();
 
-// Gọi trong loop() để chấp nhận client mới
+// Quên mọi client mà không truy cập W5500 (dùng trước khi reset chip)
+void TcpPush_Reset();
+
+// Gọi trong loop() để chấp nhận client mới, gửi dữ liệu chờ và dọn client chết
 void TcpPush_Loop();
 
 // Broadcast một bản tin JSON đến tất cả client đang kết nối

@@ -53,6 +53,17 @@ Trong quá trình bảo trì hoặc lắp đặt bo mạch thay thế, kỹ thu�
 ---
 
 
+### 2.3. Cập nhật Firmware qua mạng LAN (OTA)
+Áp dụng cho mạch đã chạy phiên bản có hỗ trợ OTA. Mạch đang chạy bản cũ hơn phải nạp qua USB một lần theo mục 2.2 (Lựa chọn A).
+
+1. Mở Web UI ➔ Tab **⚙️ Cấu hình** ➔ mục **Cập nhật Firmware qua mạng LAN**.
+2. Chọn file `firmware.bin` (không dùng `bootloader.bin`, `partitions.bin` hay file gộp) ➔ bấm **⬆️ Cập nhật Firmware**.
+3. Chờ thanh tiến trình đạt 100%. Mạch tự khởi động lại và trang Web tự tải lại.
+
+Cấu hình IP tĩnh được giữ nguyên. Nếu mất kết nối giữa chừng hoặc file không hợp lệ, mạch tiếp tục chạy phiên bản hiện tại. Trong lúc cập nhật không điều khiển được barrier, chỉ thực hiện khi không có xe qua lại.
+
+---
+
 ## 3. HƯỚNG DẪN KẾT NỐI PHẦN CỨNG & ĐƯA MÁY TÍNH VỀ CÙNG DẢI IP
 
 ### 3.1. Cấu hình IP Mặc định của Thiết bị
@@ -123,6 +134,13 @@ Hệ thống ESP32 đọc tín hiệu phản hồi từ các chân ngõ vào s�
 | **`CLOSED`** *(Đóng hoàn toàn)* | **`0`** | **`1`** | Giữ nguyên mức `1` liên tục `≥ 2s` (không đảo) | Cần Barrier đã hạ xuống hết cỡ chạm đất. Tín hiệu giữ nguyên liên tục `1`. |
 | **`OPENING` / `CLOSING`** *(Giữ trạng thái đang chạy)* | **`0`** | **`0`** | Giữ nguyên mức `0` liên tục `≥ 2s` (không đảo) | Đang di chuyển chưa tới bệ. Giữ nguyên trạng thái `OPENING` hoặc `CLOSING` trước đó (không có trạng thái Dừng lửng). |
 
+**Các quy tắc thời gian bổ sung:**
+- **Không có tín hiệu DI (test không tải hoặc đứt dây DI):** nếu sau **5 giây** kể từ lệnh mà không DI nào có tín hiệu, hệ thống tự chuyển `OPENING` ➔ `OPEN` hoặc `CLOSING` ➔ `CLOSED`.
+- **Lệnh đóng khi đang `OPEN`:** tín hiệu mở hoàn toàn được bỏ qua tối đa **1,2 giây** để cần kịp rời công tắc hành trình. Quá thời gian này mà cần chưa rời, trạng thái trở lại `OPEN`.
+- **Lọc nhiễu:** tín hiệu DI được lọc khoảng **45 ms** để chống nhiễu và khe hở của nguồn 24V AC 50Hz.
+
+> ⚠️ **Lưu ý an toàn:** Khi không có tín hiệu DI, `OPEN` / `CLOSED` chỉ là trạng thái suy đoán theo thời gian. Không dùng làm căn cứ duy nhất để kết luận cần đã hạ hoặc đã nâng.
+
 > 📌 **Ghi chú kỹ thuật về mức logic tín hiệu:**  
 > - **Mức `1` (Active):** Có điện áp `+24V` xuất từ ZL38 vào chân DI của ESP32 (Optocoupler cách ly dẫn ➔ GPIO reading = `LOW`).  
 > - **Mức `0` (Inactive):** Không có điện áp `0V` / thả nổi (Optocoupler ngắt ➔ GPIO reading = `HIGH`).
@@ -170,6 +188,7 @@ Tab dành cho kỹ thuật viên kiểm tra độc lập các rơ-le và đườ
    - **BẬT (ON):** Bật cố định rơ-le.
    - **TẮT (OFF):** Tắt rơ-le.
    - Đèn LED màu xanh chỉ thị trạng thái thực tế của từng rơ-le theo thời gian thực.
+3. **Trạng thái 8 ngõ vào DI (DI1 ➔ DI8):** Hiển thị mức `0` / `1` sau bộ lọc, cập nhật mỗi 0,5 giây khi đang mở tab này.
 
 ### 5.3. Tab 3: ⚙️ Cấu hình Mạng & Hệ thống (Network Config)
 
@@ -190,6 +209,8 @@ Tab cho phép thay đổi thông số mạng tĩnh và lưu cố định vào b�
    - Trang Web tự động hiện hộp thoại đếm ngược **5 giây** và chuyển hướng trình duyệt sang địa chỉ IP mới.
 3. **Giám sát TCP Push Server (Port 8080):**
    - Hiển thị địa chỉ TCP Socket (`<IP_ESP32>:8080`) và số lượng Client (Phần mềm bãi xe) đang kết nối trực tiếp.
+4. **Cập nhật Firmware qua mạng LAN:** Xem mục 2.3.
+5. **Chẩn đoán từ xa:** Xem lý do reset gần nhất, xem log thiết bị và khởi động lại mạch từ xa.
 
 ---
 
@@ -207,7 +228,9 @@ Dành cho nhà phát triển phần mềm bãi xe / Camera AI gửi lệnh đi�
         *   `3`: Barrier Xe máy 2 (Relay CH5/CH6, DI5/DI6)
         *   `4`: Barrier Dự phòng (Relay CH7/CH8, DI7/DI8)
     *   `action` *(Bắt buộc)*: `open` | `close`
-    *   `duration` *(Tùy chọn)*: Thời gian xung (ms), mặc định `400`.
+    *   `duration` *(Tùy chọn)*: Thời gian xung (ms), từ `100` đến `5000`, mặc định `400`. Giá trị ngoài khoảng được đưa về `400`.
+*   Cho phép đảo chiều ngay khi đang chạy. Rơ-le chiều cũ được tắt trước khi kích chiều mới.
+*   **Mã lỗi:** `400` khi sai `id` hoặc `action`, `503` khi mất kết nối dây mạng.
 
 **Ví dụ 1: Mở Barrier 1 (Ô tô 1)**  
 `GET http://192.168.1.200/api/barrier?id=1&action=open`
@@ -274,13 +297,19 @@ Dành cho nhà phát triển phần mềm bãi xe / Camera AI gửi lệnh đi�
   "barrier_1_state": "OPEN",
   "barrier_2_state": "CLOSED",
   "barrier_3_state": "OPENING",
-  "barrier_4_state": "OPENING"
+  "barrier_4_state": "OPENING",
+  "reset_reason": "POWERON"
 }
 ```
 
+*   `di1`–`di8`: mức tín hiệu sau bộ lọc (`1` = có điện áp kích).
+*   `reset_reason`: lý do khởi động lại gần nhất: `POWERON` (cấp nguồn), `SOFTWARE` (đổi IP, OTA, reboot từ xa), `TASK_WDT` / `INT_WDT` / `WDT` (watchdog), `PANIC` (lỗi phần mềm), `BROWNOUT` (sụt nguồn), `EXTERNAL`, `USB`, `UNKNOWN`.
+
 ### 6.3. Điều khiển Kênh Relay Thô (Raw Relay Control)
 *   **Endpoint:** `GET /api/relay`
-*   **Tham số:** `ch` (`1`–`8` hoặc `all`), `action` (`pulse` | `on` | `off`), `duration` (ms).
+*   **Tham số:** `ch` (`1`–`8` hoặc `all`), `action` (`pulse` | `on` | `off`), `duration` (ms, mặc định `400`).
+*   Trả về mã `400` nếu thiếu `ch` hoặc `ch` ngoài khoảng `1`–`8`. Phiên bản trước tự kích CH1 trong trường hợp này.
+*   Đây là lệnh thô để kiểm tra phần cứng, **không có interlock** giữa rơ-le Mở và Đóng. Vận hành barrier phải dùng `/api/barrier`.
 
 **Ví dụ Bật Relay 3:**  
 `GET http://192.168.1.200/api/relay?ch=3&action=on`
@@ -289,6 +318,34 @@ Dành cho nhà phát triển phần mềm bãi xe / Camera AI gửi lệnh đi�
 ### 6.4. Đổi IP qua API
 *   **Endpoint:** `GET /api/config/setip?ip=192.168.1.150&gw=192.168.1.1&sn=255.255.255.0`
 
+### 6.5. Cập nhật Firmware (OTA)
+*   **Endpoint:** `POST /api/ota`
+*   **Body:** nội dung thô (raw binary) của `firmware.bin`, bắt buộc có header `Content-Length`. Không dùng `multipart/form-data`.
+
+```bash
+curl --data-binary @firmware.bin http://192.168.1.200/api/ota
+```
+
+**Phản hồi thành công** (mạch tự khởi động lại ngay sau đó):
+```json
+{"status":"ok","message":"Cap nhat thanh cong, dang khoi dong lai..."}
+```
+
+**Phản hồi lỗi:** mã `400` (sai file, thiếu `Content-Length`, file quá lớn) hoặc `500` (mất kết nối, quá 5 giây không có dữ liệu, lỗi ghi flash):
+```json
+{"status":"error","error":"Khong phai firmware.bin cua ESP32-S3"}
+```
+
+### 6.6. Khởi động lại từ xa
+*   **Endpoint:** `GET` hoặc `POST /api/reboot`
+*   **Phản hồi:** `{"status":"ok","message":"Dang khoi dong lai..."}`. Tất cả rơ-le được tắt trước khi khởi động lại.
+
+### 6.7. Xem Log thiết bị
+*   **Endpoint:** `GET /api/logs`
+*   **Phản hồi:** văn bản thuần (`text/plain`), tối đa 48 dòng gần nhất, cũ trước mới sau. Đầu mỗi dòng là số giây từ lúc khởi động. Log nằm trong RAM nên mất khi khởi động lại.
+
+> ⚠️ **Bảo mật:** Các API không có xác thực, kể cả OTA và reboot. Chỉ kết nối thiết bị vào mạng LAN nội bộ tin cậy.
+
 ---
 
 ## 7. TÀI LIỆU TÍCH HỢP TCP PUSH SERVER (PORT 8080 - REALTIME)
@@ -296,7 +353,8 @@ Dành cho nhà phát triển phần mềm bãi xe / Camera AI gửi lệnh đi�
 Giúp phần mềm bãi xe không cần tốn tài nguyên gọi API (polling) liên tục.
 
 - **Địa chỉ kết nối:** Socket TCP `192.168.1.200:8080`
-- **Tối đa client:** 4 kết nối đồng thời.
+- **Tối đa client:** 4 kết nối đồng thời. Client thứ 5 nhận `{"event":"rejected","reason":"max_clients"}` rồi bị đóng kết nối.
+- **Tự dọn kết nối chết:** ESP32 đóng kết nối khi client ngắt hoặc không nhận dữ liệu quá 5 giây. Phần mềm tích hợp cần tự kết nối lại khi mất kết nối, sau đó gọi `/api/status` để lấy trạng thái hiện tại.
 - **Định dạng dữ liệu:** JSON (mỗi sự kiện nằm trên 1 dòng kết thúc bằng `\r\n`).
 
 ### 7.1. Hướng dẫn Cấu hình Phần mềm PuTTY để Test Nhận Bản tin Realtime
@@ -328,7 +386,7 @@ Dành cho kỹ thuật viên muốn kiểm tra nhanh việc nhận bản tin s�
 
 ### 7.2. Bản tin khi vừa kết nối thành công (Welcome message):
 ```json
-{"event":"connected","ip":"192.168.1.200","port":8080,"version":"2.0_4Barrier"}
+{"event":"connected","ip":"192.168.1.200","port":8080,"version":"1.0"}
 ```
 
 ### 7.3. Bản tin Sự kiện đẩy về Thời gian thực (Event Push):
@@ -352,6 +410,8 @@ Dành cho kỹ thuật viên muốn kiểm tra nhanh việc nhận bản tin s�
 | Báo lỗi `Request Timed Out` khi ping | • Khác dải IP Subnet.<br>• ESP32 chưa cấp nguồn. | • Đặt lại Subnet Mask `255.255.255.0`.<br>• Kiểm tra nguồn DC cấp cho ESP32. |
 | Đèn Web UI hiện `OFFLINE` màu đỏ | • Dứt dây mạng LAN.<br>• ESP32 đang khởi động lại. | • Kiểm tra lại dây cáp LAN.<br>• Chờ 5 giây rồi tải lại trang (`Ctrl + F5`). |
 | Đổi IP xong bị mất kết nối Web | Máy tính chưa đổi dải IP theo IP mới của ESP32. | Đổi IP tĩnh máy tính sang cùng dải với IP mới (Ví dụ đổi ESP32 thành `10.0.0.200` thì đổi máy tính thành `10.0.0.100`). |
+| Không vào được Web ngay sau khi cập nhật Firmware | Địa chỉ MAC của mạch thay đổi khi lên phiên bản mới, máy tính còn nhớ MAC cũ. | Mở CMD bằng quyền Administrator, chạy `arp -d *` rồi thử lại. |
+| Mạch tự khởi động lại | Watchdog, sụt nguồn hoặc nhiễu. | Xem **Lý do reset gần nhất** ở Tab Cấu hình (`reset_reason` trong `/api/status`). `BROWNOUT`: kiểm tra nguồn cấp. |
 | Quên địa chỉ IP đã lưu trong NVS | Không nhớ IP tĩnh đã cài. | Nạp lại firmware hoặc chạy lệnh xóa NVS: `pio run -t erase` để ESP32 quay về `192.168.1.200`. |
 
 ---

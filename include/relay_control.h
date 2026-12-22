@@ -4,13 +4,6 @@
 #include <Arduino.h>
 
 // ==========================================
-// CẤU HÌNH I2C & TCA9554
-// ==========================================
-#define TCA9554_I2C_ADDR 0x20
-#define I2C_SDA_PIN      42    // Waveshare ESP32-S3: SDA = GPIO42
-#define I2C_SCL_PIN      41    // Waveshare ESP32-S3: SCL = GPIO41
-
-// ==========================================
 // CẤU HÌNH BARRIER
 // ==========================================
 
@@ -48,6 +41,7 @@ void Relay_Pulse(uint8_t ch, uint16_t duration_ms);  // Xung kênh ch trong dura
 void Relay_On(uint8_t ch);                            // Bật kênh ch giữ nguyên
 void Relay_Off(uint8_t ch);                           // Tắt kênh ch
 uint8_t Relay_GetState();                             // Trả về byte trạng thái 8 kênh
+bool Relay_GetDI(uint8_t di);                         // DI1..DI8 sau bộ lọc, true = đang có điện áp kích
 
 // ==========================================
 // HÀM ĐIỀU KHIỂN BARRIER (Hỗ trợ 4 Barrier)

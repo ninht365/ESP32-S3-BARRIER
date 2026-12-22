@@ -1,0 +1,123 @@
+// Test state machine barrier trên máy tính, không cần mạch. Chạy từ thư mục gốc:
+//   g++ -std=c++17 -Itest/host/stubs -Iinclude test/host/test_relay.cpp src/relay_control.cpp -o .pio/test_relay && .pio/test_relay
+#include <Arduino.h>
+#include <Wire.h>
+#include <cstdarg>
+#include <functional>
+#include <vector>
+#include "config.h"
+#include "relay_control.h"
+
+#define CHECK(cond) do { if (!(cond)) { printf("FAIL dong %d: %s (t=%u)\n", __LINE__, #cond, nowMs); failures++; } } while (0)
+
+FakeWire Wire;
+static uint32_t nowMs = 0xFFFFFFFFu - 20000; // millis() tràn giữa chừng bài test
+static int failures = 0;
+static std::vector<std::string> events;
+static std::function<bool(uint8_t)> diActive = [](uint8_t) { return false; }; // theo số GPIO
+
+uint32_t millis32() { return nowMs; }
+void delay(unsigned long ms) { nowMs += ms; }
+int digitalRead(uint8_t pin) { return diActive(pin) ? LOW : HIGH; }
+void Diag_Log(const char*, ...) {}
+void TcpPush_Broadcast(const String& json) { events.push_back(json); }
+
+static void run(uint32_t ms) { while (ms--) { nowMs++; Relay_Loop(); } }
+static int count(const std::string& s) { int n = 0; for (auto& e : events) n += e.find(s) != std::string::npos; return n; }
+static bool ac() { return nowMs % 10 < 8; }                 // 24V AC 50Hz: mất 2ms mỗi 10ms
+static bool blink() { return (nowMs / 500) % 2 && ac(); }   // Đèn báo chạy 1Hz
+static BarrierState st(int id) { return Relay_GetBarrierState(id); }
+
+int main() {
+    // Barrier 3 đang đóng sẵn (DI5 = 1 dạng AC) khi khởi động: không được báo OPENING giả
+    diActive = [](uint8_t p) { return p == DI5_PIN && ac(); };
+    Relay_Init();
+    CHECK(!Wire.allOnGlitch);
+    CHECK(Wire.regs[3] == 0x00 && Wire.regs[1] == 0x00);
+    run(50);
+    CHECK(st(3) == BARRIER_CLOSED);
+    CHECK(count("OPENING") == 0);
+    CHECK(st(1) == BARRIER_IDLE);
+    diActive = [](uint8_t) { return false; };
+
+    // Không tải: tự hoàn tất sau 5s, xung relay 400ms
+    events.clear();
+    CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK);
+    CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_IGNORED);
+    run(399); CHECK(Relay_GetState() == 0x01);
+    run(1);   CHECK(Relay_GetState() == 0x00);
+    CHECK(count("relay_off") == 1);
+    run(4599); CHECK(st(1) == BARRIER_OPENING);
+    run(1);    CHECK(st(1) == BARRIER_OPEN);
+    CHECK(count("\"state\":\"OPEN\"") == 1);
+    CHECK(Relay_BarrierCmd(1, ACTION_CLOSE) == BARRIER_CMD_OK);
+    run(4999); CHECK(st(1) == BARRIER_CLOSING);
+    run(1);    CHECK(st(1) == BARRIER_CLOSED);
+
+    // Đảo chiều giữa xung: relay chiều cũ phải tắt trước, có relay_off, không bật đồng thời
+    events.clear();
+    Relay_BarrierCmd(1, ACTION_OPEN);
+    run(100);
+    CHECK(Relay_BarrierCmd(1, ACTION_CLOSE) == BARRIER_CMD_OK);
+    CHECK(Relay_GetState() == 0x02 && Wire.regs[1] == 0x02);
+    CHECK(count("relay_off\",\"channel\":1") == 1);
+    run(350); CHECK(Relay_GetState() == 0x02); // Timer cũ của CH1 không được cắt CH2
+    run(50);  CHECK(Relay_GetState() == 0x00);
+
+    // Relay_On giữa lúc đang xung thì giữ nguyên, không bị timer cũ tắt
+    Relay_Pulse(8, 400); run(100); Relay_On(8); run(1000);
+    CHECK(Relay_GetState() == 0x80);
+    Relay_Off(8);
+
+    // Có tải thật trên barrier 2, tín hiệu AC: nâng 7s (quá NO_DI_TIMEOUT) rồi mở hoàn toàn
+    events.clear();
+    Relay_BarrierCmd(2, ACTION_OPEN);
+    diActive = [](uint8_t p) { return p == DI3_PIN && blink(); };
+    run(7000); CHECK(st(2) == BARRIER_OPENING);
+    diActive = [](uint8_t p) { return p == DI4_PIN && ac(); };
+    run(3000); CHECK(st(2) == BARRIER_OPEN);
+    CHECK(count("barrier_state\",\"barrier\":2") == 2); // OPENING, OPEN - không nháy
+
+    // Đóng từ OPEN: công tắc hành trình còn = 1 thêm 800ms, không được nhảy ngược về OPEN
+    events.clear();
+    Relay_BarrierCmd(2, ACTION_CLOSE);
+    run(800); CHECK(st(2) == BARRIER_CLOSING);
+    diActive = [](uint8_t p) { return p == DI3_PIN && blink(); };
+    run(6000); CHECK(st(2) == BARRIER_CLOSING);
+    diActive = [](uint8_t p) { return p == DI3_PIN && ac(); };
+    run(2700); CHECK(st(2) == BARRIER_CLOSED);
+    CHECK(count("barrier_state\",\"barrier\":2") == 2); // CLOSING, CLOSED
+
+    // Ra lệnh đóng nhưng cần không nhúc nhích: hết grace phải báo lại OPEN
+    diActive = [](uint8_t p) { return p == DI4_PIN && ac(); };
+    run(100);  CHECK(st(2) == BARRIER_OPEN);
+    Relay_BarrierCmd(2, ACTION_CLOSE);
+    run(1190); CHECK(st(2) == BARRIER_CLOSING);
+    run(20);   CHECK(st(2) == BARRIER_OPEN);
+
+    // Nhiễu EMI: xung 3ms mỗi 100ms trên DI8 không được tính là tín hiệu
+    diActive = [](uint8_t p) { return p == DI8_PIN && nowMs % 100 < 3; };
+    run(3000); CHECK(!Relay_GetDI(8) && st(4) == BARRIER_IDLE);
+    // Mất tín hiệu thật được nhận sau ~45ms
+    diActive = [](uint8_t p) { return p == DI8_PIN; };
+    run(40); CHECK(Relay_GetDI(8));
+    diActive = [](uint8_t) { return false; };
+    run(40); CHECK(Relay_GetDI(8));
+    run(10); CHECK(!Relay_GetDI(8));
+
+    // TCA9554 bị reset về 0xFF: khôi phục cấu hình và đúng relay đang bật
+    Relay_On(5);
+    Wire.regs[1] = Wire.regs[3] = 0xFF;
+    run(1001);
+    CHECK(Wire.regs[3] == 0x00 && Wire.regs[1] == 0x10 && !Wire.allOnGlitch);
+
+    // Lỗi I2C đúng lúc tắt relay: relay không được kẹt ON
+    Wire.failNext = 1; Relay_Off(5);
+    CHECK(Wire.regs[1] == 0x00);
+    Relay_On(5); Wire.failNext = 3; Relay_Off(5);
+    run(1100);
+    CHECK(Wire.regs[1] == 0x00);
+
+    printf(failures ? "%d LOI\n" : "PASS\n", failures);
+    return failures != 0;
+}

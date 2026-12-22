@@ -1,37 +1,128 @@
 #include "relay_control.h"
 #include "config.h"
 #include "tcp_push.h"
+#include "diag.h"
 #include <Wire.h>
+#include <esp_task_wdt.h>
+
+static const uint32_t NO_DI_TIMEOUT_MS   = 5000; // Không có tín hiệu DI nào sau lệnh → tự hoàn tất
+static const uint32_t CLOSE_GRACE_MS     = 1200; // Sau lệnh đóng, chờ cần rời công tắc hành trình mở
+static const uint8_t  DI_FILTER_MS       = 45;   // DI phải mất tín hiệu liên tục chừng này mới coi là 0
+static const uint32_t TCA_CHECK_MS       = 1000;
 
 // ==========================================
 // TRẠNG THÁI NỘI BỘ
 // ==========================================
-static unsigned long relayOffTime[8]  = {0};
-static bool          relayPulsing[8]  = {false};
-static uint8_t       currentRelayState = 0x00;
+static unsigned long relayPulseStart[8] = {0};
+static uint16_t      relayPulseMs[8]    = {0};
+static bool          relayPulsing[8]    = {false};
+static uint8_t       currentRelayState  = 0x00;
+static bool          tcaOk              = true;
 
 struct BarrierContext {
+    uint8_t relayOpenCh;
+    uint8_t relayCloseCh;
+    uint8_t diFullyOpen;    // Số thứ tự DI (1..8)
+    uint8_t diMovingClosed;
     BarrierState state = BARRIER_IDLE;
     unsigned long lastDIToggleTime = 0;
     bool lastDIMovingState = false;
-    bool diActive = false;
+    unsigned long cmdTime = 0;
+    bool diActive = false;   // Đã thấy tín hiệu DI kể từ lệnh gần nhất
+    bool closeGrace = false; // Đang bỏ qua DI_Open sau lệnh đóng
     BarrierAction lastAction = ACTION_OPEN; // Nhớ hướng di chuyển gần nhất từ lệnh
-    uint8_t relayOpenCh;
-    uint8_t relayCloseCh;
-    uint8_t diFullyOpenPin;
-    uint8_t diMovingClosedPin;
 };
 
-static BarrierContext barriers[4];
+static BarrierContext barriers[4] = {
+    {B1_RELAY_OPEN, B1_RELAY_CLOSE, 2, 1}, // Ô tô 1
+    {B2_RELAY_OPEN, B2_RELAY_CLOSE, 4, 3}, // Xe máy 1
+    {B3_RELAY_OPEN, B3_RELAY_CLOSE, 6, 5}, // Xe máy 2
+    {B4_RELAY_OPEN, B4_RELAY_CLOSE, 8, 7}, // Dự phòng
+};
+
+// ==========================================
+// BỘ LỌC DI
+// ==========================================
+static const uint8_t DI_PINS[8] = {DI1_PIN, DI2_PIN, DI3_PIN, DI4_PIN, DI5_PIN, DI6_PIN, DI7_PIN, DI8_PIN};
+static uint8_t diCount[8] = {0};
+static bool    diLevel[8] = {false};
+
+// Bộ tích phân có trễ: có tín hiệu cộng 2, mất tín hiệu trừ 1 mỗi ms. Khe hở 1-2ms quanh điểm 0V
+// của 24V AC không kéo được về 0, còn xung nhiễu đơn lẻ không lên được tới ngưỡng.
+static void sampleDI(uint8_t elapsedMs) {
+    for (int i = 0; i < 8; i++) {
+        // Optocoupler Active-LOW: LOW nghĩa là có điện áp kích vào chân DI
+        if (digitalRead(DI_PINS[i]) == LOW) diCount[i] = min(diCount[i] + 2 * elapsedMs, (int)DI_FILTER_MS);
+        else                                diCount[i] = max(diCount[i] - elapsedMs, 0);
+
+        if (diCount[i] == DI_FILTER_MS) diLevel[i] = true;
+        else if (diCount[i] == 0)       diLevel[i] = false;
+    }
+}
+
+bool Relay_GetDI(uint8_t di) {
+    return di >= 1 && di <= 8 && diLevel[di - 1];
+}
 
 // ==========================================
 // THAO TÁC I2C THẤP
 // ==========================================
-static void writeTCA9554(uint8_t data) {
+static bool writeReg(uint8_t reg, uint8_t data) {
     Wire.beginTransmission(TCA9554_I2C_ADDR);
-    Wire.write(0x01); // Output Port Register
+    Wire.write(reg);
     Wire.write(data);
-    Wire.endTransmission();
+    return Wire.endTransmission() == 0;
+}
+
+// Ghi output (0x01) trước rồi mới bật chế độ OUTPUT (0x03): sau reset, thanh ghi output của
+// TCA9554 là 0xFF nên làm ngược lại sẽ kích thoáng qua cả 8 relay.
+static bool configureTCA9554() {
+    return writeReg(0x01, currentRelayState) && writeReg(0x03, 0x00);
+}
+
+static void setTcaOk(bool ok) {
+    if (ok != tcaOk) Diag_Log("[RELAY] TCA9554 %s", ok ? "DA PHUC HOI" : "LOI I2C! Dang thu phuc hoi...");
+    tcaOk = ok;
+}
+
+// Chip I2C bị nhiễu có thể giữ SDA ở LOW mãi: phát 9 xung SCL + STOP để giải phóng bus
+static void recoverI2C() {
+    Wire.end();
+    pinMode(I2C_SDA_PIN, INPUT_PULLUP);
+    pinMode(I2C_SCL_PIN, OUTPUT_OPEN_DRAIN);
+    for (int i = 0; i < 9; i++) {
+        digitalWrite(I2C_SCL_PIN, LOW);  delayMicroseconds(5);
+        digitalWrite(I2C_SCL_PIN, HIGH); delayMicroseconds(5);
+    }
+    digitalWrite(I2C_SCL_PIN, LOW);
+    pinMode(I2C_SDA_PIN, OUTPUT_OPEN_DRAIN);
+    digitalWrite(I2C_SDA_PIN, LOW);  delayMicroseconds(5);
+    digitalWrite(I2C_SCL_PIN, HIGH); delayMicroseconds(5);
+    digitalWrite(I2C_SDA_PIN, HIGH);
+    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    setTcaOk(configureTCA9554());
+}
+
+static void writeTCA9554() {
+    if (writeReg(0x01, currentRelayState)) return;
+    setTcaOk(false);
+    recoverI2C();
+}
+
+// Brownout/EMI làm TCA9554 reset về 0xFF (toàn bộ INPUT, relay nhả) mà không báo lỗi I2C
+static void checkTCA9554() {
+    Wire.beginTransmission(TCA9554_I2C_ADDR);
+    Wire.write(0x03);
+    if (Wire.endTransmission(false) != 0 || Wire.requestFrom((uint8_t)TCA9554_I2C_ADDR, (size_t)1) != 1) {
+        setTcaOk(false);
+        recoverI2C();
+        return;
+    }
+    uint8_t cfg = Wire.read();
+    if (cfg != 0x00) {
+        Diag_Log("[RELAY] TCA9554 mat cau hinh (0x03 = 0x%02X), cau hinh lai", cfg);
+        setTcaOk(configureTCA9554());
+    }
 }
 
 // ==========================================
@@ -41,66 +132,21 @@ void Relay_Init() {
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
     delay(10);
 
-    Serial.printf("[RELAY] Quet I2C tai 0x%02X (SDA:%d SCL:%d)...\n",
-                  TCA9554_I2C_ADDR, I2C_SDA_PIN, I2C_SCL_PIN);
-    Wire.beginTransmission(TCA9554_I2C_ADDR);
-    if (Wire.endTransmission() == 0) {
-        Serial.println("[RELAY] TCA9554 PHAT HIEN OK!");
-    } else {
-        Serial.println("[RELAY] CANH BAO: TCA9554 KHONG PHAT HIEN! Kiem tra SDA/SCL.");
-    }
-
-    // Cấu hình tất cả 8 chân TCA9554 là OUTPUT
-    Wire.beginTransmission(TCA9554_I2C_ADDR);
-    Wire.write(0x03); // Configuration Register
-    Wire.write(0x00); // 0x00 = tất cả OUTPUT
-    Wire.endTransmission();
-
-    writeTCA9554(0x00); // Tắt tất cả relay
+    // Tắt tất cả relay, cấu hình cả 8 chân TCA9554 là OUTPUT
+    if (configureTCA9554()) Diag_Log("[RELAY] TCA9554 PHAT HIEN OK!");
+    else                    setTcaOk(false);
 
     // Cấu hình DI Pins với INPUT_PULLUP (Optocoupler cách ly của Waveshare kích khi kéo xuống LOW)
-    pinMode(DI1_PIN, INPUT_PULLUP);
-    pinMode(DI2_PIN, INPUT_PULLUP);
-    pinMode(DI3_PIN, INPUT_PULLUP);
-    pinMode(DI4_PIN, INPUT_PULLUP);
-    pinMode(DI5_PIN, INPUT_PULLUP);
-    pinMode(DI6_PIN, INPUT_PULLUP);
-    pinMode(DI7_PIN, INPUT_PULLUP);
-    pinMode(DI8_PIN, INPUT_PULLUP);
+    for (uint8_t pin : DI_PINS) pinMode(pin, INPUT_PULLUP);
 
-    // Cấu hình Barrier 1 (Ô tô 1)
-    barriers[0].relayOpenCh = B1_RELAY_OPEN;
-    barriers[0].relayCloseCh = B1_RELAY_CLOSE;
-    barriers[0].diFullyOpenPin = DI2_PIN;
-    barriers[0].diMovingClosedPin = DI1_PIN;
-    barriers[0].lastDIMovingState = (digitalRead(DI1_PIN) == LOW);
-    barriers[0].lastDIToggleTime = millis() - 3000;
+    // Nạp sẵn bộ lọc để barrier đang OPEN/CLOSED được nhận đúng ngay, không báo OPENING giả lúc khởi động
+    for (int i = 0; i < DI_FILTER_MS; i++) { sampleDI(1); delay(1); }
+    for (BarrierContext& b : barriers) {
+        b.lastDIMovingState = Relay_GetDI(b.diMovingClosed);
+        b.lastDIToggleTime  = millis() - 3000;
+    }
 
-    // Cấu hình Barrier 2 (Xe máy 1)
-    barriers[1].relayOpenCh = B2_RELAY_OPEN;
-    barriers[1].relayCloseCh = B2_RELAY_CLOSE;
-    barriers[1].diFullyOpenPin = DI4_PIN;
-    barriers[1].diMovingClosedPin = DI3_PIN;
-    barriers[1].lastDIMovingState = (digitalRead(DI3_PIN) == LOW);
-    barriers[1].lastDIToggleTime = millis() - 3000;
-
-    // Cấu hình Barrier 3 (Xe máy 2)
-    barriers[2].relayOpenCh = B3_RELAY_OPEN;
-    barriers[2].relayCloseCh = B3_RELAY_CLOSE;
-    barriers[2].diFullyOpenPin = DI6_PIN;
-    barriers[2].diMovingClosedPin = DI5_PIN;
-    barriers[2].lastDIMovingState = (digitalRead(DI5_PIN) == LOW);
-    barriers[2].lastDIToggleTime = millis() - 3000;
-
-    // Cấu hình Barrier 4 (Dự phòng)
-    barriers[3].relayOpenCh = B4_RELAY_OPEN;
-    barriers[3].relayCloseCh = B4_RELAY_CLOSE;
-    barriers[3].diFullyOpenPin = DI8_PIN;
-    barriers[3].diMovingClosedPin = DI7_PIN;
-    barriers[3].lastDIMovingState = (digitalRead(DI7_PIN) == LOW);
-    barriers[3].lastDIToggleTime = millis() - 3000;
-
-    Serial.printf("[RELAY] Khoi tao xong 4 Barrier.\n");
+    Diag_Log("[RELAY] Khoi tao xong 4 Barrier.");
 }
 
 // ==========================================
@@ -108,88 +154,106 @@ void Relay_Init() {
 // ==========================================
 void Relay_On(uint8_t ch) {
     if (ch < 1 || ch > 8) return;
+    relayPulsing[ch - 1] = false;
     currentRelayState |= (1 << (ch - 1));
-    writeTCA9554(currentRelayState);
+    writeTCA9554();
 }
 
 void Relay_Off(uint8_t ch) {
     if (ch < 1 || ch > 8) return;
+    relayPulsing[ch - 1] = false;
     currentRelayState &= ~(1 << (ch - 1));
-    writeTCA9554(currentRelayState);
+    writeTCA9554();
 }
 
 void Relay_Pulse(uint8_t ch, uint16_t duration_ms) {
     if (ch < 1 || ch > 8) return;
     Relay_On(ch);
-    relayOffTime[ch - 1]  = millis() + duration_ms;
-    relayPulsing[ch - 1]  = true;
+    relayPulseStart[ch - 1] = millis();
+    relayPulseMs[ch - 1]    = duration_ms;
+    relayPulsing[ch - 1]    = true;
 }
 
 uint8_t Relay_GetState() {
     return currentRelayState;
 }
 
+static void endPulse(uint8_t ch) {
+    Relay_Off(ch);
+    TcpPush_Broadcast("{\"event\":\"relay_off\",\"channel\":" + String(ch)
+                      + ",\"timestamp_ms\":" + String(millis()) + "}");
+    Diag_Log("[RELAY] CH%d -> OFF (ket thuc xung)", ch);
+}
+
+static void broadcastState(uint8_t barrier_id) {
+    TcpPush_Broadcast("{\"event\":\"barrier_state\",\"barrier\":" + String(barrier_id)
+                      + ",\"state\":\"" + Relay_BarrierStateName(barriers[barrier_id - 1].state)
+                      + "\",\"timestamp_ms\":" + String(millis()) + "}");
+}
+
 // ==========================================
 // LOOP & STATE MACHINE
 // ==========================================
 void Relay_Loop() {
+    static unsigned long lastRun = 0;
+    static unsigned long lastTcaCheck = 0;
     unsigned long now = millis();
-    
+    if (now == lastRun) return; // Chạy tối đa 1 lần/ms để gọi được từ các vòng chờ
+    // Giới hạn 5ms: loop bị trễ lâu không được để 1 mẫu đơn lẻ vượt qua bộ lọc
+    sampleDI(min(now - lastRun, 5UL));
+    lastRun = now;
+
     // 1. Tắt các relay đã hết thời gian pulse
     for (int i = 0; i < 8; i++) {
-        if (relayPulsing[i] && now >= relayOffTime[i]) {
-            relayPulsing[i] = false;
-            Relay_Off(i + 1);
-            uint8_t ch = i + 1;
-            String evt = "{\"event\":\"relay_off\",\"channel\":"
-                       + String(ch) + ",\"timestamp_ms\":" + String(now) + "}";
-            TcpPush_Broadcast(evt);
-            Serial.printf("[RELAY] CH%d -> OFF (ket thuc xung)\n", ch);
-        }
+        if (relayPulsing[i] && now - relayPulseStart[i] >= relayPulseMs[i]) endPulse(i + 1);
     }
 
-    // 2. Đọc trạng thái DI cho 4 Barrier
+    if (now - lastTcaCheck >= TCA_CHECK_MS) {
+        lastTcaCheck = now;
+        checkTCA9554();
+    }
+
+    // 2. Cập nhật trạng thái 4 Barrier theo DI
     for (int i = 0; i < 4; i++) {
-        // Optocoupler Active-LOW: digitalRead() == LOW nghĩa là có điện áp (+V) kích vào chân DI
-        bool fullyOpen = (digitalRead(barriers[i].diFullyOpenPin) == LOW);
-        bool movingClosed = (digitalRead(barriers[i].diMovingClosedPin) == LOW);
+        BarrierContext& b = barriers[i];
+        bool fullyOpen    = Relay_GetDI(b.diFullyOpen);
+        bool movingClosed = Relay_GetDI(b.diMovingClosed);
 
-        if (movingClosed != barriers[i].lastDIMovingState) {
-            barriers[i].lastDIMovingState = movingClosed;
-            barriers[i].lastDIToggleTime = now;
+        if (movingClosed != b.lastDIMovingState) {
+            b.lastDIMovingState = movingClosed;
+            b.lastDIToggleTime  = now;
         }
 
-        if (fullyOpen || movingClosed) {
-            barriers[i].diActive = true;
+        // Vừa ra lệnh đóng: cần chưa kịp rời công tắc hành trình nên DI_Open cũ không có giá trị
+        if (b.closeGrace) {
+            if (!fullyOpen || now - b.cmdTime >= CLOSE_GRACE_MS) b.closeGrace = false;
+            else fullyOpen = false;
         }
 
-        unsigned long timeSinceToggle = now - barriers[i].lastDIToggleTime;
-        BarrierState newState = barriers[i].state;
+        if (fullyOpen || movingClosed) b.diActive = true;
 
+        BarrierState newState = b.state;
         if (fullyOpen) {
-            // 1. Mở hoàn toàn: DI2 = 1 (DI1 không quan tâm giá trị)
+            // Mở hoàn toàn: DI_Open = 1 (không quan tâm DI_MovingClosed)
             newState = BARRIER_OPEN;
-        } else if (movingClosed && timeSinceToggle < 2000) {
-            // 2. Đang nâng/hạ: DI2 = 0; DI1 nhấp nháy 0/1 trong vòng 2s
-            if (barriers[i].lastAction == ACTION_CLOSE || barriers[i].state == BARRIER_CLOSING) {
-                newState = BARRIER_CLOSING;
-            } else {
-                newState = BARRIER_OPENING; 
-            }
-        } else if (movingClosed && timeSinceToggle >= 2000) {
-            // 3. Đóng hoàn toàn: DI2 = 0; DI1 = 1 giữ liên tục >= 2s
+        } else if (movingClosed && now - b.lastDIToggleTime < 2000) {
+            // Đang nâng/hạ: DI_Open = 0, DI_MovingClosed nhấp nháy 0/1 trong vòng 2s
+            newState = (b.lastAction == ACTION_CLOSE || b.state == BARRIER_CLOSING) ? BARRIER_CLOSING : BARRIER_OPENING;
+        } else if (movingClosed) {
+            // Đóng hoàn toàn: DI_Open = 0, DI_MovingClosed = 1 giữ liên tục >= 2s
             newState = BARRIER_CLOSED;
-        } else if (!movingClosed && timeSinceToggle >= 2000) {
-            // 4. DI2 = 0, DI1 = 0 từ giây thứ 2 đổ đi: Giữ nguyên trạng thái di chuyển dở dang (không có STOPPED)
-            // Không thay đổi newState (giữ nguyên barriers[i].state)
+        } else if (!b.diActive && now - b.cmdTime >= NO_DI_TIMEOUT_MS) {
+            // Test không tải / đứt dây DI: tự hoàn tất để Web UI không bị khóa nút mãi
+            if (b.state == BARRIER_OPENING)      newState = BARRIER_OPEN;
+            else if (b.state == BARRIER_CLOSING) newState = BARRIER_CLOSED;
         }
+        // Còn lại (cả 2 DI = 0): giữ nguyên trạng thái đang di chuyển, không có STOPPED
 
-        if (newState != barriers[i].state && newState != BARRIER_UNKNOWN) {
-            barriers[i].state = newState;
-            String evt = "{\"event\":\"barrier_state\",\"barrier\":" + String(i + 1) + ",\"state\":\"" + Relay_BarrierStateName(newState) + "\",\"timestamp_ms\":" + String(now) + "}";
-            TcpPush_Broadcast(evt);
-            Serial.printf("[BARRIER %d] DI Phản Hồi -> DI_Close:%d | DI_Open:%d => Trạng Thái: %s\n", 
-                          i + 1, movingClosed ? 1 : 0, fullyOpen ? 1 : 0, Relay_BarrierStateName(newState));
+        if (newState != b.state) {
+            b.state = newState;
+            broadcastState(i + 1);
+            Diag_Log("[BARRIER %d] DI_Close:%d DI_Open:%d%s => %s", i + 1, movingClosed, fullyOpen,
+                     b.diActive ? "" : " (khong co DI)", Relay_BarrierStateName(newState));
         }
     }
 }
@@ -215,67 +279,54 @@ const char* Relay_BarrierStateName(BarrierState state) {
 
 BarrierResult Relay_BarrierCmd(uint8_t barrier_id, BarrierAction action, uint16_t duration_ms) {
     if (barrier_id < 1 || barrier_id > 4) return BARRIER_CMD_ERR_ID;
-    int idx = barrier_id - 1;
-    
-    uint8_t ch = 0;
-    const char* actionName = "";
+    BarrierContext& b = barriers[barrier_id - 1];
 
-    if (action == ACTION_OPEN) {
-        if (barriers[idx].state == BARRIER_OPEN || barriers[idx].state == BARRIER_OPENING) {
-            Serial.printf("[BARRIER %d] Bo qua lenh MO vi dang/da mo.\n", barrier_id);
-            return BARRIER_CMD_IGNORED;
-        }
-        ch = barriers[idx].relayOpenCh;
-        actionName = "open";
-        barriers[idx].state = BARRIER_OPENING;
-        barriers[idx].lastAction = ACTION_OPEN;
-    } else if (action == ACTION_CLOSE) {
-        if (barriers[idx].state == BARRIER_CLOSED || barriers[idx].state == BARRIER_CLOSING) {
-            Serial.printf("[BARRIER %d] Bo qua lenh DONG vi dang/da dong.\n", barrier_id);
-            return BARRIER_CMD_IGNORED;
-        }
-        ch = barriers[idx].relayCloseCh;
-        actionName = "close";
-        barriers[idx].state = BARRIER_CLOSING;
-        barriers[idx].lastAction = ACTION_CLOSE;
+    bool isOpen = (action == ACTION_OPEN);
+    BarrierState moving = isOpen ? BARRIER_OPENING : BARRIER_CLOSING;
+    BarrierState done   = isOpen ? BARRIER_OPEN    : BARRIER_CLOSED;
+    const char* actionName = isOpen ? "open" : "close";
+
+    if (b.state == moving || b.state == done) {
+        Diag_Log("[BARRIER %d] Bo qua lenh %s vi dang %s", barrier_id, actionName, Relay_BarrierStateName(b.state));
+        return BARRIER_CMD_IGNORED;
     }
 
-    if (ch == 0) return BARRIER_CMD_ERR_ID;
+    uint8_t ch         = isOpen ? b.relayOpenCh  : b.relayCloseCh;
+    uint8_t oppositeCh = isOpen ? b.relayCloseCh : b.relayOpenCh;
 
-    // Reset cờ kích hoạt DI và timer nhấp nháy khi nhận lệnh mới
-    barriers[idx].diActive = false;
-    barriers[idx].lastDIToggleTime = millis();
+    // Interlock: không bao giờ để relay MỞ và ĐÓNG của cùng barrier bật đồng thời
+    if (relayPulsing[oppositeCh - 1])                     endPulse(oppositeCh);
+    else if (currentRelayState & (1 << (oppositeCh - 1))) Relay_Off(oppositeCh);
+
+    b.state            = moving;
+    b.lastAction       = action;
+    b.diActive         = false;
+    b.closeGrace       = !isOpen;
+    b.cmdTime          = millis();
+    b.lastDIToggleTime = b.cmdTime;
 
     // Pulse lệnh điều khiển nút bấm
     Relay_Pulse(ch, duration_ms);
 
-    String evtCmd = "{\"event\":\"barrier_cmd\",\"barrier\":" + String(barrier_id) 
-                  + ",\"channel\":" + String(ch) 
-                  + ",\"action\":\"" + String(actionName) 
-                  + "\",\"duration_ms\":" + String(duration_ms) 
-                  + ",\"timestamp_ms\":" + String(millis()) + "}";
-    TcpPush_Broadcast(evtCmd);
+    TcpPush_Broadcast("{\"event\":\"barrier_cmd\",\"barrier\":" + String(barrier_id)
+                      + ",\"channel\":" + String(ch)
+                      + ",\"action\":\"" + actionName
+                      + "\",\"duration_ms\":" + String(duration_ms)
+                      + ",\"timestamp_ms\":" + String(millis()) + "}");
+    broadcastState(barrier_id);
 
-    String evtSt = "{\"event\":\"barrier_state\",\"barrier\":" + String(barrier_id)
-                 + ",\"state\":\"" + Relay_BarrierStateName(barriers[idx].state)
-                 + "\",\"timestamp_ms\":" + String(millis()) + "}";
-    TcpPush_Broadcast(evtSt);
-
-    Serial.printf("[BARRIER %d] Nhan lenh %s (CH%d xung %dms) -> State: %s\n", 
-                  barrier_id, actionName, ch, duration_ms, Relay_BarrierStateName(barriers[idx].state));
-
+    Diag_Log("[BARRIER %d] Nhan lenh %s (CH%d xung %dms) -> State: %s",
+             barrier_id, actionName, ch, duration_ms, Relay_BarrierStateName(b.state));
     return BARRIER_CMD_OK;
 }
 
 // ==========================================
 // CHẨN ĐOÁN
 // ==========================================
+// Không quét GPIO 4-11 (DI1-DI8): Wire.begin() sẽ phá cấu hình INPUT_PULLUP của DI
 static const uint8_t PIN_CANDIDATES[][2] = {
     {42, 41},  // Waveshare ESP32-S3 (chuẩn)
-    {8,  9},
-    {6,  7},
     {1,  2},
-    {10, 11},
     {21, 47},
     {3,  46},
 };
@@ -287,6 +338,7 @@ String Relay_I2CScan() {
     for (int p = 0; p < NUM_PIN_CANDIDATES; p++) {
         uint8_t sda = PIN_CANDIDATES[p][0];
         uint8_t scl = PIN_CANDIDATES[p][1];
+        esp_task_wdt_reset(); // Bus bị kẹt: mỗi địa chỉ chờ tới 50ms
         Wire.end();
         Wire.begin(sda, scl);
         delay(5);
@@ -318,6 +370,6 @@ String Relay_I2CScan() {
 
 void Relay_WriteRaw(uint8_t data) {
     currentRelayState = data;
-    writeTCA9554(data);
-    Serial.printf("[RELAY RAW] Ghi 0x%02X vao TCA9554\n", data);
+    writeTCA9554();
+    Diag_Log("[RELAY RAW] Ghi 0x%02X vao TCA9554", data);
 }

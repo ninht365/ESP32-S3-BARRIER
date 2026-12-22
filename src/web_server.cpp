@@ -3,48 +3,124 @@
 #include "config_manager.h"
 #include "config.h"
 #include "tcp_push.h"
+#include "ethernet_driver.h"
+#include "diag.h"
 #include "web_index.h"
-#include <Ethernet.h>
+#include <Update.h>
+#include <esp_app_format.h>
+#include <esp_app_desc.h>
+#include <esp_task_wdt.h>
 
-// Override begin() để tránh ambiguous call
-class FixedEthernetServer : public EthernetServer {
-public:
-    FixedEthernetServer(uint16_t port) : EthernetServer(port) {}
-    void begin(uint16_t port = 0) {
-        (void)port;
-        EthernetServer::begin();
-    }
-};
+static const uint32_t HTTP_HEADER_TIMEOUT_MS = 800;
+static const uint32_t OTA_IDLE_TIMEOUT_MS    = 5000;
+static const size_t   HTTP_MAX_LINE          = 256;
 
-static FixedEthernetServer server(80);
+static FixedEthernetServer server(HTTP_PORT);
 
 void WebServer_Init() {
     server.begin();
-    Serial.println("[WEB] HTTP Server Port 80 san sang.");
+    Diag_Log("[WEB] HTTP Server Port %d san sang.", HTTP_PORT);
 }
 
-// Gửi HTML theo chunk nhỏ để tránh tràn buffer W5500
-static void sendChunked(EthernetClient& client, const char* data, size_t len) {
-    const size_t CHUNK = 512;
-    size_t sent = 0;
-    while (sent < len) {
-        size_t toSend = min(CHUNK, len - sent);
-        client.write((const uint8_t*)(data + sent), toSend);
-        sent += toSend;
-        delay(1);
+static void sendResponse(EthernetClient& client, const char* status, const char* type, const char* body, size_t len) {
+    String head = String("HTTP/1.1 ") + status
+                + "\r\nContent-Type: " + type
+                + "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: " + String(len)
+                + "\r\n\r\n";
+    if (!Eth_Write(client, head.c_str(), head.length()) || !Eth_Write(client, body, len)) {
+        Diag_Log("[WEB] Client ngat giua chung khi dang gui phan hoi");
     }
 }
 
 // Helper: gửi JSON response
 static void sendJSON(EthernetClient& client, const String& json, int code = 200) {
-    String status = (code == 200) ? "200 OK" : (code == 400 ? "400 Bad Request" : "500 Internal Server Error");
-    client.println("HTTP/1.1 " + status);
-    client.println("Content-Type: application/json");
-    client.println("Access-Control-Allow-Origin: *");
-    client.println("Connection: close");
-    client.println("Content-Length: " + String(json.length()));
-    client.println();
-    client.print(json);
+    const char* status = (code == 200) ? "200 OK"
+                       : (code == 400) ? "400 Bad Request"
+                       : (code == 503) ? "503 Service Unavailable"
+                       :                 "500 Internal Server Error";
+    sendResponse(client, status, "application/json", json.c_str(), json.length());
+}
+
+// Đóng kết nối, chờ 700ms (đủ cho xung mặc định 400ms) rồi tắt relay và khởi động lại
+static void restartDevice(EthernetClient& client, const char* reason) {
+    Diag_Log("[SYSTEM] Khoi dong lai: %s", reason);
+    client.stop();
+    unsigned long start = millis();
+    while (millis() - start < 700) { Relay_Loop(); delay(1); }
+    Relay_WriteRaw(0x00); // TCA9554 không reset cùng ESP32
+    ESP.restart();
+}
+
+// Chặn nạp nhầm file: phải là app ESP32-S3 (không phải bootloader.bin hay file gộp nạp từ 0x0)
+static bool isValidAppImage(const uint8_t* data, size_t len) {
+    const size_t descOffset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    if (len < descOffset + sizeof(uint32_t)) return false;
+    esp_image_header_t header;
+    uint32_t descMagic;
+    memcpy(&header, data, sizeof(header));
+    memcpy(&descMagic, data + descOffset, sizeof(descMagic));
+    return header.magic == ESP_IMAGE_HEADER_MAGIC
+        && header.chip_id == ESP_CHIP_ID_ESP32S3
+        && descMagic == ESP_APP_DESC_MAGIC_WORD;
+}
+
+// Nhận raw binary và ghi vào phân vùng OTA còn trống. Phân vùng đang chạy và NVS không bị đụng tới.
+static void handleOta(EthernetClient& client, long contentLength) {
+    static uint8_t buf[1024];
+
+    if (contentLength <= 0) {
+        sendJSON(client, "{\"status\":\"error\",\"error\":\"Thieu Content-Length\"}", 400);
+        return;
+    }
+    if (!Update.begin(contentLength)) {
+        Diag_Log("[OTA] Tu choi file %ld bytes: %s", contentLength, Update.errorString());
+        sendJSON(client, String("{\"status\":\"error\",\"error\":\"") + Update.errorString() + "\"}", 400);
+        return;
+    }
+    Diag_Log("[OTA] Bat dau nhan %ld bytes", contentLength);
+
+    const char* error = nullptr;
+    int  code = 500;
+    long received = 0;
+    size_t filled = 0;
+    unsigned long lastData = millis();
+
+    while (received < contentLength && !error) {
+        Relay_Loop();
+        esp_task_wdt_reset();
+
+        size_t chunk = min((size_t)(contentLength - received), sizeof(buf)); // Kích thước khối đang gom
+        int n = client.available() ? client.read(buf + filled, chunk - filled) : 0;
+        if (n <= 0) {
+            if (!client.connected())                                error = "Mat ket noi khi dang tai len";
+            else if (millis() - lastData >= OTA_IDLE_TIMEOUT_MS)    error = "Qua thoi gian cho du lieu";
+            continue;
+        }
+        lastData = millis();
+        filled += n;
+        if (filled < chunk) continue;
+
+        if (received == 0 && !isValidAppImage(buf, filled)) {
+            error = "Khong phai firmware.bin cua ESP32-S3";
+            code  = 400;
+        } else if (Update.write(buf, filled) != filled) {
+            error = Update.errorString();
+        }
+        received += filled;
+        filled = 0;
+    }
+
+    // Update.end() kiểm tra checksum/SHA256 của image trước khi đổi phân vùng khởi động
+    if (!error && !Update.end()) error = Update.errorString();
+
+    if (error) {
+        Update.abort();
+        Diag_Log("[OTA] THAT BAI sau %ld bytes: %s", received, error);
+        sendJSON(client, String("{\"status\":\"error\",\"error\":\"") + error + "\"}", code);
+        return;
+    }
+    sendJSON(client, "{\"status\":\"ok\",\"message\":\"Cap nhat thanh cong, dang khoi dong lai...\"}");
+    restartDevice(client, "OTA thanh cong");
 }
 
 // Helper: đọc tham số URL, VD: getParam("ip=192.168.1.1", "ip") → "192.168.1.1"
@@ -73,216 +149,226 @@ static String getParam(const String& req, const String& key) {
     return decoded;
 }
 
+static void handleRequest(EthernetClient& client, const String& reqLine, long contentLength) {
+    // ==================================================
+    // ROUTE: GET /api/barrier?id=1..4&action=open|close
+    // ==================================================
+    if (reqLine.indexOf("/api/barrier") != -1) {
+        if (Ethernet.linkStatus() != LinkON) {
+            sendJSON(client, "{\"result\":\"error\",\"error\":\"eth_link_off\",\"message\":\"Day mang bi ngat\"}", 503);
+        } else {
+            String action = getParam(reqLine, "action");
+            int duration = 400;
+            String durStr = getParam(reqLine, "duration");
+            if (durStr.length() > 0) duration = durStr.toInt();
+            if (duration < 100 || duration > 5000) duration = 400;
+
+            String idStr = getParam(reqLine, "id");
+            int barrier_id = (idStr.length() > 0) ? idStr.toInt() : 1;
+
+            BarrierAction act = (BarrierAction)0;
+            if      (action == "open")  act = ACTION_OPEN;
+            else if (action == "close") act = ACTION_CLOSE;
+
+            if (act == 0) {
+                sendJSON(client, "{\"result\":\"error\",\"error\":\"action phai la open hoac close\"}", 400);
+            } else if (barrier_id < 1 || barrier_id > 4) {
+                sendJSON(client, "{\"result\":\"error\",\"error\":\"id phai tu 1 den 4\"}", 400);
+            } else {
+                BarrierResult res = Relay_BarrierCmd(barrier_id, act, (uint16_t)duration);
+                String resStr = (res == BARRIER_CMD_OK)        ? "ok"
+                              : (res == BARRIER_CMD_PREEMPTED) ? "preempted"
+                              : (res == BARRIER_CMD_IGNORED)   ? "ignored"
+                              :                                  "busy";
+                String jsonResp = "{\"result\":\"" + resStr
+                                + "\",\"barrier\":" + String(barrier_id)
+                                + ",\"action\":\"" + action
+                                + "\",\"duration_ms\":" + String(duration)
+                                + ",\"current_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(barrier_id))) + "\"}";
+                sendJSON(client, jsonResp);
+            }
+        }
+
+    // ==================================================
+    // ROUTE: GET /api/status
+    // ==================================================
+    } else if (reqLine.indexOf("/api/status") != -1) {
+        uint8_t st = Relay_GetState();
+        bool ethLink = (Ethernet.linkStatus() == LinkON);
+        unsigned long uptimeSec = millis() / 1000;
+        String chJson = "{";
+        for (int i = 1; i <= 8; i++) {
+            if (i > 1) chJson += ",";
+            chJson += "\"CH" + String(i) + "\":" + (((st >> (i-1)) & 1) ? "true" : "false");
+        }
+        chJson += "}";
+        String jsonResp = "{\"status\":\"online\""
+            + String(",\"ip\":\"") + Ethernet.localIP().toString() + "\""
+            + ",\"gateway\":\"" + Config_GetGateway().toString() + "\""
+            + ",\"subnet\":\""  + Config_GetSubnet().toString() + "\""
+            + ",\"uptime_s\":"  + String(uptimeSec)
+            + ",\"eth_link\":"  + (ethLink ? "true" : "false")
+            + ",\"tcp_clients\":" + String(TcpPush_ClientCount())
+            + ",\"relays_byte\":"+ String(st)
+            + ",\"relays\":"    + chJson
+            + ",\"di1\":"       + String(Relay_GetDI(1) ? 1 : 0)
+            + ",\"di2\":"       + String(Relay_GetDI(2) ? 1 : 0)
+            + ",\"di3\":"       + String(Relay_GetDI(3) ? 1 : 0)
+            + ",\"di4\":"       + String(Relay_GetDI(4) ? 1 : 0)
+            + ",\"di5\":"       + String(Relay_GetDI(5) ? 1 : 0)
+            + ",\"di6\":"       + String(Relay_GetDI(6) ? 1 : 0)
+            + ",\"di7\":"       + String(Relay_GetDI(7) ? 1 : 0)
+            + ",\"di8\":"       + String(Relay_GetDI(8) ? 1 : 0)
+            + ",\"barrier_1_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(1))) + "\""
+            + ",\"barrier_2_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(2))) + "\""
+            + ",\"barrier_3_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(3))) + "\""
+            + ",\"barrier_4_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(4))) + "\""
+            + ",\"reset_reason\":\"" + Diag_ResetReason() + "\""
+            + "}";
+        sendJSON(client, jsonResp);
+
+    // ==================================================
+    // ROUTE: GET /api/config/get
+    // ==================================================
+    } else if (reqLine.indexOf("/api/config/get") != -1) {
+        sendJSON(client, Config_GetJson());
+
+    // ==================================================
+    // ROUTE: GET /api/config/setip?ip=...&gw=...&sn=...
+    // ==================================================
+    } else if (reqLine.indexOf("/api/config/setip") != -1) {
+        String ip = getParam(reqLine, "ip");
+        String gw = getParam(reqLine, "gw");
+        String sn = getParam(reqLine, "sn");
+        if (sn.length() == 0) sn = "255.255.255.0"; // mặc định
+
+        if (ip.length() == 0 || gw.length() == 0) {
+            sendJSON(client, "{\"status\":\"error\",\"error\":\"Thieu tham so ip hoac gw\"}", 400);
+        } else if (!Config_SaveNetwork(ip, gw, sn)) {
+            sendJSON(client, "{\"status\":\"error\",\"error\":\"IP hoac GW khong hop le\"}", 400);
+        } else {
+            sendJSON(client, "{\"status\":\"ok\",\"new_ip\":\"" + ip + "\",\"message\":\"Dang khoi dong lai...\"}");
+            restartDevice(client, "ap dung IP moi");
+        }
+
+    // ==================================================
+    // ROUTE: GET /api/relay  (raw channel access, tương thích ngược)
+    // ==================================================
+    } else if (reqLine.indexOf("/api/relay") != -1) {
+        int duration = 400;
+        String durStr = getParam(reqLine, "duration");
+        if (durStr.length() > 0) duration = durStr.toInt();
+        if (duration < 1 || duration > 65535) duration = 400;
+
+        bool isOn  = (reqLine.indexOf("action=on")  != -1);
+        bool isOff = (reqLine.indexOf("action=off") != -1);
+        bool isAll = (reqLine.indexOf("ch=all")     != -1);
+
+        String jsonResp;
+        if (isAll) {
+            for (int i = 1; i <= 8; i++) { if (isOn) Relay_On(i); else Relay_Off(i); }
+            jsonResp = "{\"status\":\"ok\",\"all_action\":\"" + String(isOn ? "on" : "off") + "\"}";
+        } else {
+            String chStr = getParam(reqLine, "ch");
+            int ch = chStr.toInt();
+            if (ch < 1 || ch > 8) {
+                sendJSON(client, "{\"status\":\"error\",\"error\":\"ch phai tu 1 den 8 hoac all\"}", 400);
+                return;
+            }
+            if (isOn)       Relay_On(ch);
+            else if (isOff) Relay_Off(ch);
+            else            Relay_Pulse(ch, (uint16_t)duration);
+            const char* cmd = isOn ? "on" : (isOff ? "off" : "pulse");
+            jsonResp = "{\"status\":\"success\",\"channel\":" + String(ch)
+                     + ",\"duration_ms\":" + String(duration)
+                     + ",\"command\":\"" + cmd + "\"}";
+        }
+        sendJSON(client, jsonResp);
+
+    // ==================================================
+    // ROUTE: GET /api/i2cscan
+    // ==================================================
+    } else if (reqLine.indexOf("/api/i2cscan") != -1) {
+        sendJSON(client, Relay_I2CScan());
+
+    // ==================================================
+    // ROUTE: GET /api/rawwrite?val=N
+    // ==================================================
+    } else if (reqLine.indexOf("/api/rawwrite") != -1) {
+        String valStr = getParam(reqLine, "val");
+        uint8_t rawVal = (valStr.length() > 0) ? (uint8_t)valStr.toInt() : 0xFF;
+        Relay_WriteRaw(rawVal);
+        sendJSON(client, "{\"status\":\"ok\",\"raw_byte\":" + String(rawVal) + "}");
+
+    // ==================================================
+    // ROUTE: POST /api/ota  (body = raw firmware.bin)
+    // ==================================================
+    } else if (reqLine.indexOf("/api/ota") != -1) {
+        if (reqLine.startsWith("POST ")) handleOta(client, contentLength);
+        else sendJSON(client, "{\"status\":\"error\",\"error\":\"Phai dung POST\"}", 400);
+
+    // ==================================================
+    // ROUTE: GET|POST /api/reboot
+    // ==================================================
+    } else if (reqLine.indexOf("/api/reboot") != -1) {
+        sendJSON(client, "{\"status\":\"ok\",\"message\":\"Dang khoi dong lai...\"}");
+        restartDevice(client, "lenh /api/reboot");
+
+    // ==================================================
+    // ROUTE: GET /api/logs
+    // ==================================================
+    } else if (reqLine.indexOf("/api/logs") != -1) {
+        String logs = Diag_GetLogs();
+        sendResponse(client, "200 OK", "text/plain; charset=utf-8", logs.c_str(), logs.length());
+
+    } else if (reqLine.indexOf("/favicon.ico") != -1) {
+        static const char NO_CONTENT[] = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        Eth_Write(client, NO_CONTENT, sizeof(NO_CONTENT) - 1);
+
+    // ==================================================
+    // ROUTE: GET /  (Web UI HTML)
+    // ==================================================
+    } else {
+        sendResponse(client, "200 OK", "text/html; charset=utf-8", INDEX_HTML, strlen(INDEX_HTML));
+    }
+}
+
 void WebServer_Loop() {
     EthernetClient client = server.accept();
-    if (!client) client = server.available();
     if (!client) return;
+    client.setConnectionTimeout(200); // Giới hạn thời gian stop() chờ đóng kết nối
 
-    String reqLine = "";
-    bool gotReqLine = false;
-    bool currentLineIsBlank = true;
+    String reqLine, line;
+    line.reserve(HTTP_MAX_LINE);
+    long contentLength = 0;
+    bool tooLong = false;
+    unsigned long start = millis();
 
-    unsigned long timeout = millis() + 3000;
-    unsigned long lastRelayTick = millis();
-
-    while (client.connected() && millis() < timeout) {
-        // Gọi Relay_Loop để nhả xung đúng hẹn ngay cả khi đang đợi HTTP headers
-        if (millis() - lastRelayTick >= 10) {
-            Relay_Loop();
-            lastRelayTick = millis();
-        }
-
+    while (client.connected() && millis() - start < HTTP_HEADER_TIMEOUT_MS) {
+        Relay_Loop(); // Nhả xung đúng hẹn ngay cả khi đang đợi HTTP headers
         if (!client.available()) continue;
         char c = client.read();
-
-        if (!gotReqLine) {
-            if (c == '\n' || c == '\r') {
-                if (reqLine.length() > 0) gotReqLine = true;
-            } else {
-                reqLine += c;
-            }
+        if (c == '\r') continue;
+        if (c != '\n') {
+            if (line.length() < HTTP_MAX_LINE) line += c;
+            else if (reqLine.length() == 0) tooLong = true; // Header khác dài quá thì chỉ cắt bớt
+            continue;
         }
 
-        if (c == '\n' && currentLineIsBlank) {
-            // Không in log Serial cho request /api/status polling liên tục
-            if (reqLine.indexOf("/api/status") == -1) {
-                Serial.println("[HTTP] " + reqLine);
+        if (line.length() > 0) {
+            if (reqLine.length() == 0) reqLine = line;
+            else if (line.substring(0, 15).equalsIgnoreCase("content-length:")) contentLength = line.substring(15).toInt();
+            line = "";
+        } else if (reqLine.length() > 0) { // Dòng trống = hết header
+            // Không ghi log các request polling liên tục
+            if (reqLine.indexOf("/api/status") == -1 && reqLine.indexOf("/api/logs") == -1
+                && reqLine.indexOf("/favicon.ico") == -1) {
+                Diag_Log("[HTTP] %s", reqLine.c_str());
             }
-
-            // ==================================================
-            // ROUTE: GET /api/barrier?id=1..4&action=open|close
-            // ==================================================
-            if (reqLine.indexOf("/api/barrier") != -1) {
-                if (Ethernet.linkStatus() != LinkON) {
-                    sendJSON(client, "{\"result\":\"error\",\"error\":\"eth_link_off\",\"message\":\"Day mang bi ngat\"}", 503);
-                } else {
-                    String action = getParam(reqLine, "action");
-                    int duration = 400;
-                    String durStr = getParam(reqLine, "duration");
-                    if (durStr.length() > 0) duration = durStr.toInt();
-                    if (duration < 100 || duration > 5000) duration = 400;
-
-                    String idStr = getParam(reqLine, "id");
-                    int barrier_id = (idStr.length() > 0) ? idStr.toInt() : 1;
-
-                    BarrierAction act = (BarrierAction)0;
-                    if      (action == "open")  act = ACTION_OPEN;
-                    else if (action == "close") act = ACTION_CLOSE;
-
-                    if (act == 0) {
-                        sendJSON(client, "{\"result\":\"error\",\"error\":\"action phai la open hoac close\"}", 400);
-                    } else if (barrier_id < 1 || barrier_id > 4) {
-                        sendJSON(client, "{\"result\":\"error\",\"error\":\"id phai tu 1 den 4\"}", 400);
-                    } else {
-                        BarrierResult res = Relay_BarrierCmd(barrier_id, act, (uint16_t)duration);
-                        String resStr = (res == BARRIER_CMD_OK)        ? "ok"
-                                      : (res == BARRIER_CMD_PREEMPTED) ? "preempted"
-                                      : (res == BARRIER_CMD_IGNORED)   ? "ignored"
-                                      :                                  "busy";
-                        String jsonResp = "{\"result\":\"" + resStr
-                                        + "\",\"barrier\":" + String(barrier_id)
-                                        + ",\"action\":\"" + action
-                                        + "\",\"duration_ms\":" + String(duration)
-                                        + ",\"current_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(barrier_id))) + "\"}";
-                        sendJSON(client, jsonResp);
-                    }
-                }
-
-            // ==================================================
-            // ROUTE: GET /api/status
-            // ==================================================
-            } else if (reqLine.indexOf("/api/status") != -1) {
-                uint8_t st = Relay_GetState();
-                bool ethLink = (Ethernet.linkStatus() == LinkON);
-                unsigned long uptimeSec = millis() / 1000;
-                String chJson = "{";
-                for (int i = 1; i <= 8; i++) {
-                    if (i > 1) chJson += ",";
-                    chJson += "\"CH" + String(i) + "\":" + (((st >> (i-1)) & 1) ? "true" : "false");
-                }
-                chJson += "}";
-                String jsonResp = "{\"status\":\"online\""
-                    + String(",\"ip\":\"") + Ethernet.localIP().toString() + "\""
-                    + ",\"gateway\":\"" + Config_GetGateway().toString() + "\""
-                    + ",\"subnet\":\""  + Config_GetSubnet().toString() + "\""
-                    + ",\"uptime_s\":"  + String(uptimeSec)
-                    + ",\"eth_link\":"  + (ethLink ? "true" : "false")
-                    + ",\"tcp_clients\":" + String(TcpPush_ClientCount())
-                    + ",\"relays_byte\":"+ String(st)
-                    + ",\"relays\":"    + chJson
-                    + ",\"di1\":"       + String(digitalRead(DI1_PIN) == LOW ? 1 : 0)
-                    + ",\"di2\":"       + String(digitalRead(DI2_PIN) == LOW ? 1 : 0)
-                    + ",\"di3\":"       + String(digitalRead(DI3_PIN) == LOW ? 1 : 0)
-                    + ",\"di4\":"       + String(digitalRead(DI4_PIN) == LOW ? 1 : 0)
-                    + ",\"di5\":"       + String(digitalRead(DI5_PIN) == LOW ? 1 : 0)
-                    + ",\"di6\":"       + String(digitalRead(DI6_PIN) == LOW ? 1 : 0)
-                    + ",\"di7\":"       + String(digitalRead(DI7_PIN) == LOW ? 1 : 0)
-                    + ",\"di8\":"       + String(digitalRead(DI8_PIN) == LOW ? 1 : 0)
-                    + ",\"barrier_1_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(1))) + "\""
-                    + ",\"barrier_2_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(2))) + "\""
-                    + ",\"barrier_3_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(3))) + "\""
-                    + ",\"barrier_4_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(4))) + "\""
-                    + "}";
-                sendJSON(client, jsonResp);
-
-            // ==================================================
-            // ROUTE: GET /api/config/get
-            // ==================================================
-            } else if (reqLine.indexOf("/api/config/get") != -1) {
-                sendJSON(client, Config_GetJson());
-
-            // ==================================================
-            // ROUTE: GET /api/config/setip?ip=...&gw=...&sn=...
-            // ==================================================
-            } else if (reqLine.indexOf("/api/config/setip") != -1) {
-                String ip = getParam(reqLine, "ip");
-                String gw = getParam(reqLine, "gw");
-                String sn = getParam(reqLine, "sn");
-                if (sn.length() == 0) sn = "255.255.255.0"; // mặc định
-
-                if (ip.length() == 0 || gw.length() == 0) {
-                    sendJSON(client, "{\"status\":\"error\",\"error\":\"Thieu tham so ip hoac gw\"}", 400);
-                } else if (!Config_SaveNetwork(ip, gw, sn)) {
-                    sendJSON(client, "{\"status\":\"error\",\"error\":\"IP hoac GW khong hop le\"}", 400);
-                } else {
-                    sendJSON(client, "{\"status\":\"ok\",\"new_ip\":\"" + ip + "\",\"message\":\"Dang khoi dong lai...\"}");
-                    client.flush();
-                    delay(500);
-                    client.stop();
-                    delay(200);
-                    Serial.println("[CONFIG] Reboot de ap dung IP moi: " + ip);
-                    ESP.restart();
-                }
-
-            // ==================================================
-            // ROUTE: GET /api/relay  (raw channel access, tương thích ngược)
-            // ==================================================
-            } else if (reqLine.indexOf("/api/relay") != -1) {
-                int duration = 400;
-                String durStr = getParam(reqLine, "duration");
-                if (durStr.length() > 0) duration = durStr.toInt();
-
-                bool isOn  = (reqLine.indexOf("action=on")  != -1);
-                bool isOff = (reqLine.indexOf("action=off") != -1);
-                bool isAll = (reqLine.indexOf("ch=all")     != -1);
-
-                String jsonResp;
-                if (isAll) {
-                    for (int i = 1; i <= 8; i++) { if (isOn) Relay_On(i); else Relay_Off(i); }
-                    jsonResp = "{\"status\":\"ok\",\"all_action\":\"" + String(isOn ? "on" : "off") + "\"}";
-                } else {
-                    String chStr = getParam(reqLine, "ch");
-                    int ch = chStr.toInt();
-                    if (ch < 1 || ch > 8) ch = 1;
-                    if (isOn)       Relay_On(ch);
-                    else if (isOff) Relay_Off(ch);
-                    else            Relay_Pulse(ch, (uint16_t)duration);
-                    const char* cmd = isOn ? "on" : (isOff ? "off" : "pulse");
-                    jsonResp = "{\"status\":\"success\",\"channel\":" + String(ch)
-                             + ",\"duration_ms\":" + String(duration)
-                             + ",\"command\":\"" + cmd + "\"}";
-                }
-                sendJSON(client, jsonResp);
-
-            // ==================================================
-            // ROUTE: GET /api/i2cscan
-            // ==================================================
-            } else if (reqLine.indexOf("/api/i2cscan") != -1) {
-                sendJSON(client, Relay_I2CScan());
-
-            // ==================================================
-            // ROUTE: GET /api/rawwrite?val=N
-            // ==================================================
-            } else if (reqLine.indexOf("/api/rawwrite") != -1) {
-                String valStr = getParam(reqLine, "val");
-                uint8_t rawVal = (valStr.length() > 0) ? (uint8_t)valStr.toInt() : 0xFF;
-                Relay_WriteRaw(rawVal);
-                sendJSON(client, "{\"status\":\"ok\",\"raw_byte\":" + String(rawVal) + "}");
-
-            // ==================================================
-            // ROUTE: GET /  (Web UI HTML)
-            // ==================================================
-            } else {
-                size_t htmlLen = strlen(INDEX_HTML);
-                client.println("HTTP/1.1 200 OK");
-                client.println("Content-Type: text/html; charset=utf-8");
-                client.println("Access-Control-Allow-Origin: *");
-                client.println("Connection: close");
-                client.println("Content-Length: " + String(htmlLen));
-                client.println();
-                sendChunked(client, INDEX_HTML, htmlLen);
-                Serial.println("[WEB] Gui HTML " + String(htmlLen) + " bytes.");
-            }
+            if (tooLong) sendJSON(client, "{\"status\":\"error\",\"error\":\"Request qua dai\"}", 400);
+            else         handleRequest(client, reqLine, contentLength);
             break;
         }
-
-        if (c == '\n') {
-            currentLineIsBlank = true;
-        } else if (c != '\r') {
-            currentLineIsBlank = false;
-        }
     }
-
-    delay(10);
     client.stop();
 }
