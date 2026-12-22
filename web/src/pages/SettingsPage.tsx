@@ -9,7 +9,7 @@ import { ErrorState, Skeleton } from "@/components/ui/states";
 import { useDeviceContext } from "@/hooks/useDevice";
 import { BARRIERS, errorMessage, laneName, setBarrierName, setNetwork, type BarrierId, type DeviceStatus } from "@/lib/api";
 import { setControlStyle, setTheme, useControlStyle, useTheme } from "@/lib/appearance";
-import { cleanIPInput, isValidIP, isValidSubnet } from "@/lib/ip";
+import { cleanIPInput, isUsableGateway, isUsableIP, isValidSubnet } from "@/lib/ip";
 import { cn } from "@/lib/utils";
 
 export function SettingsPage() {
@@ -49,18 +49,19 @@ export function SettingsPage() {
   );
 }
 
-const FIELDS = [
-  { name: "ip", label: "Địa chỉ IP", valid: isValidIP, error: "IP gồm 4 số từ 0 đến 255, ví dụ 192.168.1.200" },
-  { name: "gateway", label: "Default gateway", valid: isValidIP, error: "Gateway không hợp lệ, ví dụ 192.168.1.1" },
-  { name: "subnet", label: "Subnet mask", valid: isValidSubnet, error: "Subnet mask không hợp lệ, ví dụ 255.255.255.0" },
-] as const;
+type Network = Pick<DeviceStatus, "ip" | "gateway" | "subnet">;
+const FIELDS: { name: keyof Network; label: string; valid: (n: Network) => boolean; error: string }[] = [
+  { name: "ip", label: "Địa chỉ IP", valid: (n) => isUsableIP(n.ip, n.subnet), error: "IP không dùng được, ví dụ đúng: 192.168.1.200" },
+  { name: "gateway", label: "Default gateway", valid: (n) => isUsableGateway(n.gateway, n.ip, n.subnet), error: "Gateway phải hợp lệ và cùng dải mạng với IP" },
+  { name: "subnet", label: "Subnet mask", valid: (n) => isValidSubnet(n.subnet), error: "Subnet mask không hợp lệ, ví dụ 255.255.255.0" },
+];
 
 function NetworkForm({ initial }: { initial: DeviceStatus }) {
   const { offline, setPaused } = useDeviceContext();
-  const [values, setValues] = useState({ ip: initial.ip, gateway: initial.gateway, subnet: initial.subnet });
+  const [values, setValues] = useState<Network>({ ip: initial.ip, gateway: initial.gateway, subnet: initial.subnet });
   const [status, setStatus] = useState<"editing" | "saving" | "saved">("editing");
   const [error, setError] = useState<string | null>(null);
-  const allValid = FIELDS.every((f) => f.valid(values[f.name]));
+  const allValid = FIELDS.every((f) => f.valid(values));
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -81,7 +82,7 @@ function NetworkForm({ initial }: { initial: DeviceStatus }) {
   return (
     <form onSubmit={save} className="space-y-4" noValidate>
       {FIELDS.map(({ name, label, valid, error: hint }) => {
-        const invalid = !valid(values[name]);
+        const invalid = !valid(values);
         return (
           <div key={name}>
             <label htmlFor={name} className="mb-1.5 block text-sm font-medium">

@@ -14,6 +14,7 @@ struct String : std::string {
     String(const std::string& s) : std::string(s) {}
     String(int v) : std::string(std::to_string(v)) {}
     String(unsigned long v) : std::string(std::to_string(v)) {}
+    int indexOf(char c) const { size_t i = find(c); return i == npos ? -1 : (int)i; }
 };
 inline String operator+(const String& a, const String& b) { return String((const std::string&)a + (const std::string&)b); }
 inline String operator+(const String& a, const char* b)   { return String((const std::string&)a + b); }
