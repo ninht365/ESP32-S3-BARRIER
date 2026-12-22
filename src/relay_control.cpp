@@ -6,7 +6,7 @@
 #include <esp_task_wdt.h>
 
 static const uint32_t NO_DI_TIMEOUT_MS   = 2000; // Không tải: không có tín hiệu DI nào sau lệnh → tự hoàn tất
-static const uint32_t LOST_DI_TIMEOUT_MS = 5000; // Có tải: chờ lâu hơn để đèn chạy nháy muộn không thành báo xong giả
+static const uint32_t LOST_DI_TIMEOUT_MS = 5000; // Có tải: mất tín hiệu DI chừng này mới coi là hết chạy, đèn nháy muộn không thành báo xong giả
 static const uint32_t NO_DI_OPEN_HOLD_MS = 3000; // Không có DI: giữ OPEN thêm chừng này rồi nhả về IDLE
 static const uint32_t CLOSE_GRACE_MS     = 1200; // Sau lệnh đóng, chờ cần rời công tắc hành trình mở
 static const uint8_t  DI_FILTER_MS       = 45;   // DI phải mất tín hiệu liên tục chừng này mới coi là 0
@@ -33,7 +33,10 @@ struct BarrierContext {
     uint32_t noDiTimeout = NO_DI_TIMEOUT_MS;
     bool diActive = false;   // Đã thấy tín hiệu DI kể từ lệnh gần nhất
     bool closeGrace = false; // Đang bỏ qua DI_Open sau lệnh đóng
-    BarrierAction lastAction = ACTION_OPEN; // Nhớ hướng di chuyển gần nhất từ lệnh
+    unsigned long lastSignalTime = 0; // Lần cuối có ít nhất 1 DI kích
+    // Hướng chạy: theo lệnh, hoặc ngược với vị trí đầu vừa xác nhận (vòng từ/remote chạy cần mà không qua mạch).
+    // Chưa rõ thì chọn CLOSE: CLOSING vẫn nhận lệnh mở, còn OPENING thì bỏ qua.
+    BarrierAction direction = ACTION_CLOSE;
 };
 
 static BarrierContext barriers[4] = {
@@ -233,24 +236,38 @@ void Relay_Loop() {
             else fullyOpen = false;
         }
 
-        if (fullyOpen || movingClosed) b.diActive = true;
+        if (fullyOpen || movingClosed) {
+            b.diActive = true;
+            b.lastSignalTime = now;
+        }
 
         BarrierState newState = b.state;
         if (fullyOpen) {
             // Mở hoàn toàn: DI_Open = 1 (không quan tâm DI_MovingClosed)
             newState = BARRIER_OPEN;
+            b.direction = ACTION_CLOSE;
+            b.lastDIToggleTime = now; // 2s xác nhận đóng chỉ tính từ lúc rời vị trí mở
         } else if (movingClosed && now - b.lastDIToggleTime < 2000) {
             // Đang nâng/hạ: DI_Open = 0, DI_MovingClosed nhấp nháy 0/1 trong vòng 2s
-            newState = (b.lastAction == ACTION_CLOSE || b.state == BARRIER_CLOSING) ? BARRIER_CLOSING : BARRIER_OPENING;
+            newState = (b.direction == ACTION_CLOSE) ? BARRIER_CLOSING : BARRIER_OPENING;
         } else if (movingClosed) {
             // Đóng hoàn toàn: DI_Open = 0, DI_MovingClosed = 1 giữ liên tục >= 2s
             newState = BARRIER_CLOSED;
+            b.direction = ACTION_OPEN;
         } else if (!b.diActive && now - b.cmdTime >= b.noDiTimeout) {
             // Test không tải / đứt dây DI: tự hoàn tất để Web UI không bị khóa nút mãi
             if (b.state == BARRIER_OPENING)      newState = BARRIER_OPEN;
             else if (b.state == BARRIER_CLOSING) newState = BARRIER_CLOSED;
             // Vòng từ hạ cần mà mạch không biết: giữ OPEN mãi thì lệnh mở cho xe sau bị bỏ qua
             else if (b.state == BARRIER_OPEN && now - b.cmdTime >= b.noDiTimeout + NO_DI_OPEN_HOLD_MS) newState = BARRIER_IDLE;
+        } else if (b.diActive && b.state != BARRIER_CLOSED && now - b.lastSignalTime >= LOST_DI_TIMEOUT_MS) {
+            // Tuột dây DI hoặc cần dừng giữa chừng: không biết vị trí nữa, nhả ra để lệnh sau không bị bỏ qua.
+            // CLOSED giữ nguyên: chân [7] của ZL38 có thể là lệnh đảo chiều, đóng lặp sẽ làm cần nâng lên.
+            newState = BARRIER_IDLE;
+            b.direction = ACTION_CLOSE;
+        } else if (b.diActive && b.state == BARRIER_OPEN) {
+            // Vừa rời vị trí mở, chưa đợi đèn nháy: báo ngay để xe đến lúc này mở lại được
+            newState = BARRIER_CLOSING;
         }
         // Còn lại (cả 2 DI = 0): giữ nguyên trạng thái đang di chuyển, không có STOPPED
 
@@ -304,12 +321,13 @@ BarrierResult Relay_BarrierCmd(uint8_t barrier_id, BarrierAction action, uint16_
     else if (currentRelayState & (1 << (oppositeCh - 1))) Relay_Off(oppositeCh);
 
     b.state            = moving;
-    b.lastAction       = action;
+    b.direction        = action;
     b.noDiTimeout      = b.diActive ? LOST_DI_TIMEOUT_MS : NO_DI_TIMEOUT_MS; // Lượt trước có DI nghĩa là có tải
     b.diActive         = false;
     b.closeGrace       = !isOpen;
     b.cmdTime          = millis();
     b.lastDIToggleTime = b.cmdTime;
+    b.lastSignalTime   = b.cmdTime;
 
     // Pulse lệnh điều khiển nút bấm
     Relay_Pulse(ch, duration_ms);

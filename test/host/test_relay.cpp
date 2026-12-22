@@ -135,6 +135,61 @@ int main() {
     diActive = [](uint8_t) { return false; };
     run(6000);
 
+    // Có DI, vòng từ/remote tự chạy cần mà mạch không ra lệnh: hướng suy từ vị trí đầu, không theo lệnh cuối
+    static const auto lamp = [](uint8_t p) { return p == DI1_PIN && blink(); };   // đang chạy
+    static const auto top  = [](uint8_t p) { return p == DI2_PIN && ac(); };      // mở hoàn toàn
+    static const auto down = [](uint8_t p) { return p == DI1_PIN && ac(); };      // đóng hoàn toàn
+    static const auto none = [](uint8_t) { return false; };
+    Relay_BarrierCmd(1, ACTION_OPEN);
+    diActive = lamp; run(4000); CHECK(st(1) == BARRIER_OPENING);
+    diActive = top;  run(10000); CHECK(st(1) == BARRIER_OPEN);
+    events.clear();
+    diActive = none; run(100); CHECK(st(1) == BARRIER_CLOSING); // Rời vị trí mở là đang hạ, không đợi đèn nháy
+    diActive = lamp; run(3000); CHECK(st(1) == BARRIER_CLOSING);
+    CHECK(count("OPENING") == 0);
+    CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK && Relay_GetState() == 0x01); // Xe đến lúc cần đang hạ
+    run(4000); CHECK(st(1) == BARRIER_OPENING);
+    diActive = top;  run(5000); CHECK(st(1) == BARRIER_OPEN);
+    diActive = lamp; run(4000); CHECK(st(1) == BARRIER_CLOSING);
+    diActive = down; run(1000); CHECK(st(1) == BARRIER_CLOSING); // Vừa chạm đáy, chưa đủ 2s: vẫn phải nhận lệnh mở
+    CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK);
+    diActive = lamp; run(4000);
+    diActive = top;  run(1000);
+    CHECK(Relay_BarrierCmd(1, ACTION_CLOSE) == BARRIER_CMD_OK);
+    diActive = lamp; run(4000);
+    diActive = down; run(3000); CHECK(st(1) == BARRIER_CLOSED);
+    diActive = lamp; run(4000); CHECK(st(1) == BARRIER_OPENING); // Mở bằng remote sau lệnh đóng
+    diActive = top;  run(1000); CHECK(st(1) == BARRIER_OPEN);
+
+    // Đèn sáng cả khi cần ở trên: rời vị trí mở không được báo CLOSED ngay
+    diActive = [](uint8_t p) { return (p == DI1_PIN || p == DI2_PIN) && ac(); };
+    run(10000); CHECK(st(1) == BARRIER_OPEN);
+    diActive = down; run(1000); CHECK(st(1) == BARRIER_CLOSING);
+    run(2000); CHECK(st(1) == BARRIER_CLOSED);
+
+    // Mất cả 2 DI khi đang OPEN / OPENING / CLOSING: nhả về IDLE, lệnh mở sau đó phải chạy
+    diActive = top;  run(1000); CHECK(st(1) == BARRIER_OPEN);
+    diActive = none; run(4900); CHECK(st(1) == BARRIER_CLOSING);
+    run(200); CHECK(st(1) == BARRIER_IDLE);
+    CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK);
+    diActive = lamp; run(2000);
+    diActive = none; run(6000); CHECK(st(1) == BARRIER_IDLE);
+    CHECK(Relay_BarrierCmd(1, ACTION_CLOSE) == BARRIER_CMD_OK);
+    diActive = lamp; run(2000);
+    diActive = none; run(6000); CHECK(st(1) == BARRIER_IDLE);
+    for (int car = 0; car < 3; car++) { // Tuột hẳn dây DI: các xe sau vẫn mở được
+        CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK);
+        run(8000); CHECK(st(1) == BARRIER_IDLE);
+    }
+
+    // Chỉ đứt dây chân 5: không thấy vị trí mở, cần tự hạ vẫn phải nhận lệnh mở
+    CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK);
+    diActive = lamp; run(4000);
+    diActive = none; run(10000); CHECK(st(1) == BARRIER_IDLE);
+    diActive = lamp; run(2000); CHECK(st(1) == BARRIER_CLOSING);
+    CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK);
+    diActive = none; run(10000);
+
     // TCA9554 bị reset về 0xFF: khôi phục cấu hình và đúng relay đang bật
     Relay_On(5);
     Wire.regs[1] = Wire.regs[3] = 0xFF;
