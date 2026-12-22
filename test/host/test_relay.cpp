@@ -64,6 +64,12 @@ int main() {
         CHECK(count("barrier_state") == 3); // OPENING, OPEN, IDLE
         run(car * 60000); CHECK(st(1) == BARRIER_IDLE);
     }
+    // Xe sau bám sát: OPEN chỉ là suy đoán nên lệnh mở vẫn phải kích relay lại
+    for (int car = 0; car < 3; car++) {
+        CHECK(Relay_BarrierCmd(1, ACTION_OPEN) == BARRIER_CMD_OK && Relay_GetState() == 0x01);
+        run(2500); CHECK(st(1) == BARRIER_OPEN);
+    }
+    run(5000); CHECK(st(1) == BARRIER_IDLE);
     CHECK(Relay_BarrierCmd(1, ACTION_CLOSE) == BARRIER_CMD_OK);
     run(60000); CHECK(st(1) == BARRIER_CLOSED);
 

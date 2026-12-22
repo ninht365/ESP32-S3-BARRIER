@@ -329,7 +329,9 @@ BarrierResult Relay_BarrierCmd(uint8_t barrier_id, BarrierAction action, uint16_
     BarrierState done   = isOpen ? BARRIER_OPEN    : BARRIER_CLOSED;
     const char* actionName = isOpen ? "open" : "close";
 
-    if (b.state == moving || b.state == done) {
+    // OPEN chỉ là suy đoán (không có DI) thì vẫn mở lại: cần có thể đã tự hạ, bỏ qua là xe sau bị kẹt
+    bool guessedOpen = isOpen && b.state == BARRIER_OPEN && !b.diActive;
+    if ((b.state == moving || b.state == done) && !guessedOpen) {
         Diag_Log("[BARRIER %d] Bo qua lenh %s vi dang %s", barrier_id, actionName, Relay_BarrierStateName(b.state));
         return BARRIER_CMD_IGNORED;
     }
