@@ -223,6 +223,10 @@ static void handleRequest(EthernetClient& client, const String& reqLine, long co
             + ",\"barrier_2_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(2))) + "\""
             + ",\"barrier_3_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(3))) + "\""
             + ",\"barrier_4_state\":\"" + String(Relay_BarrierStateName(Relay_GetBarrierState(4))) + "\""
+            + ",\"barrier_1_name\":\"" + Config_GetBarrierName(1) + "\""
+            + ",\"barrier_2_name\":\"" + Config_GetBarrierName(2) + "\""
+            + ",\"barrier_3_name\":\"" + Config_GetBarrierName(3) + "\""
+            + ",\"barrier_4_name\":\"" + Config_GetBarrierName(4) + "\""
             + ",\"reset_reason\":\"" + Diag_ResetReason() + "\""
             + "}";
         sendJSON(client, jsonResp);
@@ -249,6 +253,18 @@ static void handleRequest(EthernetClient& client, const String& reqLine, long co
         } else {
             sendJSON(client, "{\"status\":\"ok\",\"new_ip\":\"" + ip + "\",\"message\":\"Dang khoi dong lai...\"}");
             restartDevice(client, "ap dung IP moi");
+        }
+
+    // ==================================================
+    // ROUTE: GET /api/config/setname?id=1..4&name=...  (name rỗng = về tên mặc định)
+    // ==================================================
+    } else if (reqLine.indexOf("/api/config/setname") != -1) {
+        // So sánh kiểu int trước khi ép về uint8_t: id=257 không được thành id=1
+        int id = getParam(reqLine, "id").toInt();
+        if (id >= 1 && id <= 4 && Config_SetBarrierName(id, getParam(reqLine, "name"))) {
+            sendJSON(client, "{\"status\":\"ok\"}");
+        } else {
+            sendJSON(client, "{\"status\":\"error\",\"error\":\"Ten hoac id khong hop le\"}", 400);
         }
 
     // ==================================================
