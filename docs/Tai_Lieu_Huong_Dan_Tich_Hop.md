@@ -30,7 +30,7 @@ Trong quá trình bảo trì hoặc lắp đặt bo mạch thay thế, kỹ thu�
 ### 2.1. Chuẩn bị công cụ
 - Cáp kết nối USB Type-C có tính năng truyền dữ liệu.
 - Máy tính chạy hệ điều hành Windows đã cài sẵn Driver CH340 hoặc CP210x (để nhận diện cổng COM).
-- Gói công cụ nạp: file `.zip` gửi kèm tài liệu này. **Không dùng lại** `Tool_Nap_FW_Barrier_v2.0_4Barrier.zip` đã tải trước đây, gói đó chứa firmware cũ.
+- Gói công cụ nạp: file `.zip` gửi kèm tài liệu này. **Không dùng lại** các gói `Tool_Nap_FW_Barrier` đã tải trước đây, chúng chứa firmware cũ.
 
 ### 2.2. Quy trình nạp Firmware
 - **Bước 1:** Chép gói công cụ nạp về máy tính và click chuột phải chọn **Extract Here** (Giải nén).
@@ -134,7 +134,7 @@ Hệ thống ESP32 đọc tín hiệu phản hồi từ các chân ngõ vào s�
 
 **Các quy tắc thời gian bổ sung:**
 - **Không có tín hiệu DI (test không tải hoặc đứt dây DI):** nếu sau **2 giây** kể từ lệnh mà không DI nào có tín hiệu, hệ thống tự chuyển `OPENING` ➔ `OPEN` hoặc `CLOSING` ➔ `CLOSED`. Barrier đã có tín hiệu DI ở lượt chạy trước thì chờ **5 giây**, để đèn báo chạy nháy muộn không bị hiểu thành đã chạy xong.
-- **Tự nhả trạng thái khi không có DI:** `OPEN` suy đoán chỉ giữ thêm **3 giây** rồi về `IDLE` (nhãn **Chờ lệnh**). Lý do: vòng từ có thể đã hạ cần mà mạch không biết, giữ `OPEN` mãi thì lệnh mở cho xe sau bị bỏ qua. Phần mềm bãi xe **không cần** gửi `close` để mở được cho xe kế tiếp, chỉ cần các lệnh `open` cách nhau từ 5 giây. Khi có DI xác nhận, `OPEN` được giữ cho tới khi cần rời vị trí mở.
+- **Tự nhả trạng thái khi không có DI:** `OPEN` suy đoán chỉ giữ thêm **3 giây** rồi về `IDLE` (nhãn **Chờ lệnh**). Lý do: vòng từ có thể đã hạ cần mà mạch không biết. Vì vậy lệnh `open` gửi lúc đang `OPEN` suy đoán **vẫn được thực hiện**, chỉ bị bỏ qua trong **2 giây** đầu khi còn `OPENING`. Phần mềm bãi xe **không cần** gửi `close` để mở được cho xe kế tiếp. Khi có DI xác nhận, `OPEN` được giữ cho tới khi cần rời vị trí mở.
 - **Cần tự chạy khi có DI (vòng từ, tự đóng, remote):** rời vị trí mở thì báo `CLOSING`, rời vị trí đóng thì báo `OPENING`, dù mạch không gửi lệnh. Lệnh `open` gửi lúc cần đang tự hạ vẫn được thực hiện. Nếu cần đổi chiều giữa hành trình bằng remote, mạch chỉ biết khi cần tới vị trí cuối.
 - **Mất cả 2 tín hiệu DI giữa chừng (tuột dây hoặc cần dừng):** sau **5 giây** hệ thống về `IDLE` để nhận lệnh tiếp. Riêng `CLOSED` được giữ nguyên.
 - **Lệnh đóng khi đang `OPEN`:** tín hiệu mở hoàn toàn được bỏ qua tối đa **1,2 giây** để cần kịp rời công tắc hành trình. Quá thời gian này mà cần chưa rời, trạng thái trở lại `OPEN`.
@@ -221,6 +221,7 @@ Mỗi hàng gồm 2 relay và 2 ngõ vào DI của cùng một barrier, bấm re
    - **Địa chỉ IP:** Nhập IP mới (Ví dụ: `192.168.1.150` hoặc `10.0.0.200`).
    - **Default gateway:** Nhập Gateway tương ứng (Ví dụ: `192.168.1.1` hoặc `10.0.0.1`).
    - **Subnet mask:** Mặc định `255.255.255.0`.
+   - IP và gateway phải **cùng dải mạng**, nếu không trang Web báo lỗi và không cho lưu.
    - Bấm **Lưu và khởi động lại**. Trang Web đếm ngược **5 giây** rồi chuyển sang địa chỉ IP mới.
 2. **Tên barrier:** Tối đa 20 ký tự, không dùng dấu `"` và `\`. Tên lưu trong bộ nhớ của mạch nên máy nào mở trang cũng thấy, không cần khởi động lại. Để trống là về tên mặc định.
 3. **Giao diện:** Chọn màu Sáng / Tối / Theo máy và kiểu điều khiển barrier (Nút Mở / Đóng hoặc Thanh gạt). Cài đặt này lưu riêng trên từng trình duyệt, đổi IP thiết bị thì phải chọn lại.
@@ -244,7 +245,8 @@ Dành cho nhà phát triển phần mềm bãi xe / Camera AI gửi lệnh đi�
     *   `action` *(Bắt buộc)*: `open` | `close`
     *   `duration` *(Tùy chọn)*: Thời gian xung (ms), từ `100` đến `5000`, mặc định `400`. Giá trị ngoài khoảng được đưa về `400`.
 *   Cho phép đảo chiều ngay khi đang chạy. Rơ-le chiều cũ được tắt trước khi kích chiều mới.
-*   **Mã lỗi:** `400` khi sai `id` hoặc `action`, `503` khi mất kết nối dây mạng.
+*   Lệnh bị bỏ qua (`ignored`) khi barrier đang chạy đúng chiều đó hoặc đã ở đúng vị trí đó. Ngoại lệ: `OPEN` chỉ là suy đoán vì không có DI thì `open` vẫn được thực hiện.
+*   **Mã lỗi:** `400` khi sai `id` hoặc `action`. `503` khi mất kết nối dây mạng, hoặc khi mạch không điều khiển được rơ-le (`"result": "error"`): barrier **không chạy**, trạng thái giữ nguyên, phần mềm cần báo người trực.
 
 **Ví dụ 1: Mở Barrier 1 (Ô tô 1)**  
 `GET http://192.168.1.200/api/barrier?id=1&action=open`
@@ -328,14 +330,16 @@ Dành cho nhà phát triển phần mềm bãi xe / Camera AI gửi lệnh đi�
 *   **Endpoint:** `GET /api/relay`
 *   **Tham số:** `ch` (`1`–`8` hoặc `all`), `action` (`pulse` | `on` | `off`), `duration` (ms, mặc định `400`).
 *   Trả về mã `400` nếu thiếu `ch` hoặc `ch` ngoài khoảng `1`–`8`. Phiên bản trước tự kích CH1 trong trường hợp này.
-*   Đây là lệnh thô để kiểm tra phần cứng, **không có interlock** giữa rơ-le Mở và Đóng. Vận hành barrier phải dùng `/api/barrier`.
+*   Bật một kênh thì kênh ngược chiều của cùng barrier (CH1/CH2, CH3/CH4, CH5/CH6, CH7/CH8) tự tắt. `ch=all` chỉ dùng được với `action=off`, bật tất cả sẽ trả mã `400`.
+*   Trả về mã `503` nếu mạch không điều khiển được rơ-le.
+*   Đây là lệnh thô để kiểm tra phần cứng, không cập nhật trạng thái barrier. Vận hành barrier phải dùng `/api/barrier`.
 
 **Ví dụ Bật Relay 3:**  
 `GET http://192.168.1.200/api/relay?ch=3&action=on`
 
 
 ### 6.4. Đổi IP và tên barrier qua API
-*   **Đổi IP:** `GET /api/config/setip?ip=192.168.1.150&gw=192.168.1.1&sn=255.255.255.0`
+*   **Đổi IP:** `GET /api/config/setip?ip=192.168.1.150&gw=192.168.1.1&sn=255.255.255.0`. IP và gateway phải cùng dải mạng, không nhận địa chỉ mạng, broadcast, `0.0.0.0`, `127.x.x.x` hay IPv6. Sai thì trả mã `400` và giữ nguyên cấu hình cũ.
 *   **Đổi tên:** `GET /api/config/setname?id=4&name=%C3%94%20t%C3%B4%202`. `name` mã hoá URL, tối đa 60 byte UTF-8, không chứa `"` và `\`; để trống là về tên mặc định. Sai thì trả mã `400`. Có hiệu lực ngay, không khởi động lại.
 
 ### 6.5. Cập nhật Firmware (OTA)
@@ -432,6 +436,7 @@ Dành cho kỹ thuật viên muốn kiểm tra nhanh việc nhận bản tin s�
 | Đổi IP xong bị mất kết nối Web | Máy tính chưa đổi dải IP theo IP mới của ESP32. | Đổi IP tĩnh máy tính sang cùng dải với IP mới (Ví dụ đổi ESP32 thành `10.0.0.200` thì đổi máy tính thành `10.0.0.100`). |
 | Không vào được Web ngay sau khi cập nhật Firmware | Địa chỉ MAC của mạch thay đổi khi lên phiên bản mới, máy tính còn nhớ MAC cũ. | Mở CMD bằng quyền Administrator, chạy `arp -d *` rồi thử lại. |
 | Mạch tự khởi động lại | Watchdog, sụt nguồn hoặc nhiễu. | Xem **Lý do reset gần nhất** ở Tab Cập nhật (`reset_reason` trong `/api/status`). `BROWNOUT`: kiểm tra nguồn cấp. |
+| Bấm Mở / Đóng báo **Khong dieu khien duoc relay (loi I2C)** | Mạch mất liên lạc với chip điều khiển rơ-le do nhiễu hoặc sụt nguồn. Lệnh đó chưa được thực hiện. | • Thử lại sau vài giây, mạch tự phục hồi mỗi giây.<br>• Vẫn lỗi thì ngắt nguồn mạch rồi cấp lại và kiểm tra nguồn. |
 | Quên địa chỉ IP đã lưu trong NVS | Không nhớ IP tĩnh đã cài. | Chạy `2_Nap_Mach_Moi.bat` (mục 2.2, Lựa chọn B) để xóa cấu hình và đưa mạch về `192.168.1.200`. Tên barrier đã đặt cũng bị xóa. |
 
 ---

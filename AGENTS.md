@@ -41,6 +41,9 @@ Hướng dẫn kỹ thuật cho coding agent (Claude Code, v.v.) khi tiếp qu�
 pio run
 ```
 
+### Test logic trên máy tính (không cần mạch, cần g++)
+Lệnh nằm ở đầu mỗi file: `test/host/test_relay.cpp` (trạng thái barrier, relay, I2C lỗi) và `test/host/test_config.cpp` (cấu hình mạng, tên barrier).
+
 ### Web UI (chạy trong thư mục `web/`, cần Node 22 trở lên)
 ```bash
 npm install
@@ -60,9 +63,10 @@ npm run build                                # Kiểm tra kiểu và ghi include
 1. **Khóa 2 nút trên Web UI là CÓ CHỦ ĐÍCH:**
    - Trong lúc barrier đang ở trạng thái `OPENING` hoặc `CLOSING`, Web UI **cố tình khóa (`disabled`) cả 2 nút MỞ và ĐÓNG** để chống người vận hành dội phím / spam nút. Thanh gạt (tuỳ chọn trong tab Cài đặt) cũng phải khóa như vậy. Không thay đổi hành vi này trừ khi có yêu cầu rõ.
 2. **API cho phép ghi đè đảo chiều:**
-   - `GET /api/barrier?id=1..4&action=open|close` **vẫn phải cho phép đảo chiều ngay lập tức** (ví dụ đang `OPENING` vẫn gọi được `close`, đang `CLOSING` vẫn gọi được `open`), chỉ bỏ qua (`ignored`) khi trùng chiều đang chạy hoặc đã hoàn thành (`OPEN` gọi `open`, `CLOSED` gọi `close`).
+   - `GET /api/barrier?id=1..4&action=open|close` **vẫn phải cho phép đảo chiều ngay lập tức** (ví dụ đang `OPENING` vẫn gọi được `close`, đang `CLOSING` vẫn gọi được `open`), chỉ bỏ qua (`ignored`) khi trùng chiều đang chạy hoặc đã hoàn thành (`OPEN` gọi `open`, `CLOSED` gọi `close`). **Ngoại lệ (theo yêu cầu):** `OPEN` chỉ là suy đoán (`diActive == false`) thì `open` vẫn phải kích relay lại, vì vòng từ có thể đã hạ cần lúc xe sau bám sát.
+   - Relay không bật được (lỗi I2C) thì trả `503` + `"result":"error"` và **giữ nguyên trạng thái barrier**, không được báo `OPENING`/`OPEN`.
 3. **Tương thích ngược API, TCP Push & NVS:**
-   - Giữ nguyên namespace NVS `"netcfg"` và các key `"ip"`, `"gw"`, `"sn"` để khi cập nhật firmware không bao giờ làm mất IP tĩnh của mạch.
+   - Giữ nguyên namespace NVS `"netcfg"` và các key `"ip"`, `"gw"`, `"sn"` để khi cập nhật firmware không bao giờ làm mất IP tĩnh của mạch. Quy tắc IP/gateway/subnet chỉ kiểm chặt khi **lưu mới** (`Config_SaveNetwork()`, giống `web/src/lib/ip.ts`); lúc khởi động chỉ loại IP không thể dùng.
    - Giữ nguyên tất cả endpoint hiện có: `/api/barrier`, `/api/status`, `/api/relay`, `/api/config/get`, `/api/config/setip`, `/api/i2cscan`, `/api/rawwrite` và format các trường JSON hiện tại (chỉ thêm trường mới, không đổi tên/xóa trường cũ).
    - Giữ nguyên định dạng sự kiện NDJSON trên TCP Push port `8080`: `connected`, `barrier_cmd`, `barrier_state`, `relay_off`.
 4. **Quy ước 4 trạng thái DI khi có tải thật (CAME ZL38):**
@@ -89,6 +93,7 @@ npm run build                                # Kiểm tra kiểu và ghi include
    - **Cách sửa:** Thêm grace-period (~1200 ms) sau `ACTION_CLOSE` bỏ qua `fullyOpen == true` cho tới khi `DI_Open` hạ về `0` hoặc hết thời gian chờ.
 4. **Thiếu Interlock relay khi API gọi đảo chiều trong lúc đang xung & lỗi `Relay_On`/`Relay_Off`:**
    - Trong `Relay_BarrierCmd()`, nếu relay chiều ngược lại đang bật/xung phải gọi `Relay_Off()` và xóa `relayPulsing[]` trước khi kích xung chiều mới.
+   - Interlock nằm trong `Relay_On()` để `/api/relay` cũng được bảo vệ; `/api/relay?ch=all&action=on` và `/api/rawwrite` bật cả cặp MỞ/ĐÓNG hoặc thiếu `val` phải trả `400`.
    - `Relay_On()` và `Relay_Off()` phải reset `relayPulsing[ch - 1] = false`.
    - Sửa so sánh thời gian xung sang phép trừ chống tràn `millis()` sau 49.7 ngày (`now - start >= duration`).
 5. **`Relay_I2CScan()` làm liệt `DI3–DI8`:**
@@ -106,7 +111,7 @@ npm run build                                # Kiểm tra kiểu và ghi include
    - `src/ethernet_driver.cpp` hardcode `DE:AD:BE:EF:FE:ED`. Phải sinh MAC duy nhất (locally administered, unicast: `mac[0] = (mac[0] & 0xFE) | 0x02`) từ `ESP.getEfuseMac()` (hoặc `esp_read_mac`).
 3. **Chống treo phần cứng do nhiễu EMI (Watchdog + Auto-recovery):**
    - Bật ESP32 Task Watchdog (`esp_task_wdt_init` / `esp_task_wdt_add`, timeout ~10–15s, reset trong `loop()` và trong các vòng đọc/ghi dài như OTA).
-   - Định kỳ kiểm tra thanh ghi cấu hình `0x03` của TCA9554 (nếu reset về `0xFF` do brownout/EMI thì cấu hình lại `0x00` và ghi lại `currentRelayState`); kiểm tra mã lỗi `Wire.endTransmission()` và có cơ chế phục hồi I2C nếu treo.
+   - Định kỳ kiểm tra thanh ghi cấu hình `0x03` của TCA9554 (nếu reset về `0xFF` do brownout/EMI thì cấu hình lại `0x00` và ghi lại `currentRelayState`) **và thanh ghi output `0x01`** (khác `currentRelayState` thì ghi lại: lệnh nhả xung bị mất do nhiễu sẽ để relay kẹt BẬT); kiểm tra mã lỗi `Wire.endTransmission()` và có cơ chế phục hồi I2C nếu treo.
    - Định kỳ kiểm tra sức khỏe W5500 (`Ethernet.hardwareStatus()` / `Ethernet.localIP() == IPAddress(0,0,0,0)`); nếu mất cấu hình thì gọi lại `Ethernet_Init()` + `TcpPush_Init()` + `WebServer_Init()`.
    - Cập nhật log Heartbeat trong `main.cpp` in đủ cả 4 barrier (B1–B4) và xóa biến thừa `lastHeartbeat_export`.
 
