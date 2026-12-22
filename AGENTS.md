@@ -68,7 +68,8 @@ npm run build                                # Kiểm tra kiểu và ghi include
 4. **Quy ước 4 trạng thái DI khi có tải thật (CAME ZL38):**
    - Không có trạng thái `STOPPED` (đã bỏ từ commit `4ad9c89`). Các trạng thái hợp lệ: `IDLE`, `OPENING`, `OPEN`, `CLOSING`, `CLOSED`.
    - `DI_Open = 1` → `OPEN`.
-   - `DI_Open = 0` và `DI_MovingClosed` đảo mức `0/1` trong vòng `< 2s` → `OPENING` hoặc `CLOSING` (phân biệt hướng bằng `lastAction`).
+   - `DI_Open = 0` và `DI_MovingClosed` đảo mức `0/1` trong vòng `< 2s` → `OPENING` hoặc `CLOSING` (phân biệt hướng bằng `direction`: theo lệnh vừa gửi, hoặc ngược với vị trí đầu vừa được DI xác nhận, vì vòng từ/remote chạy cần mà không qua mạch). Rời `OPEN` (`DI_Open` 1 → 0) là `CLOSING` ngay.
+   - Cả 2 DI = `0` liên tục `>= 5s` (`LOST_DI_TIMEOUT_MS`) khi đang `OPENING`/`CLOSING`/`OPEN` → `IDLE` (tuột dây DI hoặc cần dừng giữa chừng). `CLOSED` giữ nguyên.
    - `DI_Open = 0` và `DI_MovingClosed = 1` giữ ổn định `>= 2s` → `CLOSED`.
 
 ---
@@ -79,7 +80,7 @@ npm run build                                # Kiểm tra kiểu và ghi include
 1. **Kẹt vĩnh viễn ở `OPENING` / `CLOSING` khi test không tải hoặc mất tín hiệu DI:**
    - Thực tế test không tải (chưa đấu DI): `DI1..DI8` luôn `= 0`, nhánh `else if (!movingClosed && timeSinceToggle >= 2000)` giữ nguyên `OPENING`/`CLOSING` mãi mãi → Web UI khóa cứng cả 2 nút cho tới khi reboot.
    - `BarrierContext` đã có sẵn cờ `diActive` (reset `false` khi nhận lệnh, set `true` khi thấy DI kích) nhưng chưa dùng.
-   - **Cách sửa:** Nếu sau `NO_DI_TIMEOUT_MS` (mặc định **2000 ms**, theo yêu cầu; barrier đã từng có tín hiệu DI ở lượt trước thì chờ `LOST_DI_TIMEOUT_MS` = 5000 ms) kể từ lúc ra lệnh mà `diActive == false` (không hề có tín hiệu DI nào kích), tự hoàn tất `OPENING → OPEN` hoặc `CLOSING → CLOSED` và broadcast `barrier_state`. `OPEN` suy đoán kiểu này chỉ giữ thêm `NO_DI_OPEN_HOLD_MS` = 3000 ms rồi nhả về `IDLE`: hiện trường **không đấu dây DI**, vòng từ tự hạ cần mà mạch không biết, giữ `OPEN` thì lệnh `open` cho xe sau bị `ignored` (lỗi "mở đúng 1 lần rồi tịt" ngày 21/12/2026). Khi có tải thật (`diActive == true`), bám 100% logic DI như thiết kế cũ.
+   - **Cách sửa:** Nếu sau `NO_DI_TIMEOUT_MS` (mặc định **2000 ms**, theo yêu cầu; barrier đã từng có tín hiệu DI ở lượt trước thì chờ `LOST_DI_TIMEOUT_MS` = 5000 ms) kể từ lúc ra lệnh mà `diActive == false` (không hề có tín hiệu DI nào kích), tự hoàn tất `OPENING → OPEN` hoặc `CLOSING → CLOSED` và broadcast `barrier_state`. `OPEN` suy đoán kiểu này chỉ giữ thêm `NO_DI_OPEN_HOLD_MS` = 3000 ms rồi nhả về `IDLE`: hiện trường **không đấu dây DI**, vòng từ tự hạ cần mà mạch không biết, giữ `OPEN` thì lệnh `open` cho xe sau bị `ignored` (lỗi "mở đúng 1 lần rồi tịt" ngày 21/12/2026). Khi có tải thật (`diActive == true`), bám logic DI ở mục 3.4.
 2. **Chưa lọc xung 24V AC 50Hz / nhiễu EMI trên DI:**
    - Chân `10-E` và `10-5` của CAME ZL38 xuất **24V AC 50Hz** khi chạy điện lưới. Optocoupler 2 chiều trên Waveshare sẽ ngắt 1–2 ms tại mỗi điểm qua `0V` (mỗi 10 ms). Đọc `digitalRead()` thô làm `lastDIToggleTime` bị reset liên tục mỗi 10 ms (không bao giờ đạt `>= 2000 ms` để về `CLOSED`) và làm `DI_Open` nháy `OPEN ↔ OPENING` spam TCP Push.
    - **Cách sửa:** Thêm bộ lọc giữ mức / debounce phần mềm (~40–50 ms: chỉ coi là mất tín hiệu `0` khi đọc `HIGH` liên tục quá ~40–50 ms, và yêu cầu ổn định tối thiểu để tránh xung nhiễu EMI đơn lẻ).

@@ -128,13 +128,15 @@ Hệ thống ESP32 đọc tín hiệu phản hồi từ các chân ngõ vào s�
 | Trạng thái hệ thống (`barrier_state`) | DI2 (Phản hồi Mở) | DI1 (Phản hồi Chạy/Đóng) | Thời gian & Trạng thái tín hiệu DI1 | Mô tả hành vi vận hành thực tế |
 |:---|:---:|:---:|:---:|:---|
 | **`OPEN`** *(Mở hoàn toàn)* | **`1`** | *N/A* | *N/A* | Cần Barrier đã nâng hết cỡ lên đỉnh. Cảm biến ngắt hành trình báo mở. |
-| **`OPENING` / `CLOSING`** *(Đang nâng / Đang hạ)* | **`0`** | `0/1` | Đảo trạng thái nhấp nháy liên tục `< 2s` | Motor đang quay di chuyển cần barrier (hướng nâng/hạ xác định theo lệnh vừa phát). |
+| **`OPENING` / `CLOSING`** *(Đang nâng / Đang hạ)* | **`0`** | `0/1` | Đảo trạng thái nhấp nháy liên tục `< 2s` | Motor đang quay di chuyển cần barrier (hướng nâng/hạ xác định theo lệnh vừa phát, hoặc theo vị trí ngay trước đó nếu cần tự chạy). |
 | **`CLOSED`** *(Đóng hoàn toàn)* | **`0`** | **`1`** | Giữ nguyên mức `1` liên tục `≥ 2s` (không đảo) | Cần Barrier đã hạ xuống hết cỡ chạm đất. Tín hiệu giữ nguyên liên tục `1`. |
-| **`OPENING` / `CLOSING`** *(Giữ trạng thái đang chạy)* | **`0`** | **`0`** | Giữ nguyên mức `0` liên tục `≥ 2s` (không đảo) | Đang di chuyển chưa tới bệ. Giữ nguyên trạng thái `OPENING` hoặc `CLOSING` trước đó (không có trạng thái Dừng lửng). |
+| **`OPENING` / `CLOSING`** *(Giữ trạng thái đang chạy)* | **`0`** | **`0`** | Giữ nguyên mức `0`, dưới `5s` | Đang di chuyển chưa tới bệ. Giữ nguyên trạng thái `OPENING` hoặc `CLOSING` trước đó (không có trạng thái Dừng lửng). Quá `5s` thì về `IDLE`. |
 
 **Các quy tắc thời gian bổ sung:**
 - **Không có tín hiệu DI (test không tải hoặc đứt dây DI):** nếu sau **2 giây** kể từ lệnh mà không DI nào có tín hiệu, hệ thống tự chuyển `OPENING` ➔ `OPEN` hoặc `CLOSING` ➔ `CLOSED`. Barrier đã có tín hiệu DI ở lượt chạy trước thì chờ **5 giây**, để đèn báo chạy nháy muộn không bị hiểu thành đã chạy xong.
 - **Tự nhả trạng thái khi không có DI:** `OPEN` suy đoán chỉ giữ thêm **3 giây** rồi về `IDLE` (nhãn **Chờ lệnh**). Lý do: vòng từ có thể đã hạ cần mà mạch không biết, giữ `OPEN` mãi thì lệnh mở cho xe sau bị bỏ qua. Phần mềm bãi xe **không cần** gửi `close` để mở được cho xe kế tiếp, chỉ cần các lệnh `open` cách nhau từ 5 giây. Khi có DI xác nhận, `OPEN` được giữ cho tới khi cần rời vị trí mở.
+- **Cần tự chạy khi có DI (vòng từ, tự đóng, remote):** rời vị trí mở thì báo `CLOSING`, rời vị trí đóng thì báo `OPENING`, dù mạch không gửi lệnh. Lệnh `open` gửi lúc cần đang tự hạ vẫn được thực hiện. Nếu cần đổi chiều giữa hành trình bằng remote, mạch chỉ biết khi cần tới vị trí cuối.
+- **Mất cả 2 tín hiệu DI giữa chừng (tuột dây hoặc cần dừng):** sau **5 giây** hệ thống về `IDLE` để nhận lệnh tiếp. Riêng `CLOSED` được giữ nguyên.
 - **Lệnh đóng khi đang `OPEN`:** tín hiệu mở hoàn toàn được bỏ qua tối đa **1,2 giây** để cần kịp rời công tắc hành trình. Quá thời gian này mà cần chưa rời, trạng thái trở lại `OPEN`.
 - **Lọc nhiễu:** tín hiệu DI được lọc khoảng **45 ms** để chống nhiễu và khe hở của nguồn 24V AC 50Hz.
 
