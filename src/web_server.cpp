@@ -5,19 +5,35 @@
 #include "tcp_push.h"
 #include "ethernet_driver.h"
 #include "diag.h"
-#include "web_index.h"
 #include <Update.h>
 #include <esp_app_format.h>
 #include <esp_app_desc.h>
 #include <esp_task_wdt.h>
+#include <utility/w5100.h>
 
 static const uint32_t HTTP_HEADER_TIMEOUT_MS = 800;
 static const uint32_t OTA_IDLE_TIMEOUT_MS    = 5000;
 static const size_t   HTTP_MAX_LINE          = 256;
+static const uint32_t PAGE_STALL_MS          = 5000; // Trình duyệt không nhận thêm dữ liệu quá lâu → đóng
+
+// Web UI đã nén gzip, nhúng bằng board_build.embed_files trong platformio.ini
+extern const uint8_t INDEX_GZ_START[] asm("_binary_include_web_index_html_gz_start");
+extern const uint8_t INDEX_GZ_END[]   asm("_binary_include_web_index_html_gz_end");
+
+// Trang ~260KB được gửi từng khối xen kẽ trong loop() để không chặn lệnh /api/barrier
+struct PageJob {
+    EthernetClient client;
+    const uint8_t* data = nullptr;
+    size_t left    = 0;
+    bool   sending = false;      // W5500 đang gửi, chưa có SEND_OK
+    unsigned long lastProgress = 0;
+};
 
 static FixedEthernetServer server(HTTP_PORT);
+static PageJob pageJobs[2]; // Tối đa 2 trình duyệt tải trang cùng lúc, chừa socket cho TCP Push và API
 
 void WebServer_Init() {
+    for (PageJob& j : pageJobs) j = PageJob();
     server.begin();
     Diag_Log("[WEB] HTTP Server Port %d san sang.", HTTP_PORT);
 }
@@ -36,6 +52,7 @@ static void sendResponse(EthernetClient& client, const char* status, const char*
 static void sendJSON(EthernetClient& client, const String& json, int code = 200) {
     const char* status = (code == 200) ? "200 OK"
                        : (code == 400) ? "400 Bad Request"
+                       : (code == 404) ? "404 Not Found"
                        : (code == 503) ? "503 Service Unavailable"
                        :                 "500 Internal Server Error";
     sendResponse(client, status, "application/json", json.c_str(), json.length());
@@ -147,6 +164,59 @@ static String getParam(const String& req, const String& key) {
         }
     }
     return decoded;
+}
+
+static void pumpPages() {
+    for (PageJob& j : pageJobs) {
+        if (!j.client) continue;
+        if (j.sending && Eth_SendDone(j.client)) {
+            j.sending = false;
+            j.lastProgress = millis();
+        }
+        if (!j.sending && j.left > 0) {
+            size_t n = Eth_SendStart(j.client, j.data, j.left);
+            j.data += n;
+            j.left -= n;
+            j.sending = n > 0;
+        }
+
+        uint8_t st = j.client.status();
+        bool done = !j.sending && j.left == 0;
+        bool lost = (st != SnSR::ESTABLISHED && st != SnSR::CLOSE_WAIT) || millis() - j.lastProgress >= PAGE_STALL_MS;
+        if (!done && !lost) continue;
+        if (!done) Diag_Log("[WEB] Trang web gui do dang, con %u bytes", (unsigned)j.left);
+        j.client.stop();
+        j = PageJob();
+    }
+}
+
+// Trả true nếu đã nhận giữ client để gửi tiếp trong pumpPages()
+static bool sendPage(EthernetClient& client, const String& ifNoneMatch) {
+    const size_t len = INDEX_GZ_END - INDEX_GZ_START;
+    uint32_t crc;
+    memcpy(&crc, INDEX_GZ_START + len - 8, sizeof(crc)); // CRC32 ở cuối file gzip → đổi UI là đổi ETag
+    String etag = "\"" + String(crc, HEX) + "\"";
+    String cache = "\r\nETag: " + etag + "\r\nCache-Control: no-cache\r\nConnection: close\r\n";
+
+    if (ifNoneMatch.indexOf(etag) != -1) {
+        String head = "HTTP/1.1 304 Not Modified" + cache + "\r\n";
+        Eth_Write(client, head.c_str(), head.length());
+        return false;
+    }
+    for (PageJob& j : pageJobs) {
+        if (j.client) continue;
+        String head = "HTTP/1.1 200 OK" + cache
+                    + "Content-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\nContent-Length: " + String(len) + "\r\n\r\n";
+        if (!Eth_Write(client, head.c_str(), head.length())) return false;
+        j.client = client;
+        j.data   = INDEX_GZ_START;
+        j.left   = len;
+        j.lastProgress = millis();
+        return true;
+    }
+    static const char BUSY[] = "Thiết bị đang bận, hãy tải lại trang sau vài giây.";
+    sendResponse(client, "503 Service Unavailable", "text/plain; charset=utf-8", BUSY, sizeof(BUSY) - 1);
+    return false;
 }
 
 static void handleRequest(EthernetClient& client, const String& reqLine, long contentLength) {
@@ -341,20 +411,18 @@ static void handleRequest(EthernetClient& client, const String& reqLine, long co
         static const char NO_CONTENT[] = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
         Eth_Write(client, NO_CONTENT, sizeof(NO_CONTENT) - 1);
 
-    // ==================================================
-    // ROUTE: GET /  (Web UI HTML)
-    // ==================================================
     } else {
-        sendResponse(client, "200 OK", "text/html; charset=utf-8", INDEX_HTML, strlen(INDEX_HTML));
+        sendJSON(client, "{\"status\":\"error\",\"error\":\"API khong ton tai\"}", 404);
     }
 }
 
 void WebServer_Loop() {
+    pumpPages();
     EthernetClient client = server.accept();
     if (!client) return;
     client.setConnectionTimeout(200); // Giới hạn thời gian stop() chờ đóng kết nối
 
-    String reqLine, line;
+    String reqLine, line, ifNoneMatch;
     line.reserve(HTTP_MAX_LINE);
     long contentLength = 0;
     bool tooLong = false;
@@ -362,6 +430,7 @@ void WebServer_Loop() {
 
     while (client.connected() && millis() - start < HTTP_HEADER_TIMEOUT_MS) {
         Relay_Loop(); // Nhả xung đúng hẹn ngay cả khi đang đợi HTTP headers
+        pumpPages();
         if (!client.available()) continue;
         char c = client.read();
         if (c == '\r') continue;
@@ -374,6 +443,7 @@ void WebServer_Loop() {
         if (line.length() > 0) {
             if (reqLine.length() == 0) reqLine = line;
             else if (line.substring(0, 15).equalsIgnoreCase("content-length:")) contentLength = line.substring(15).toInt();
+            else if (line.substring(0, 14).equalsIgnoreCase("if-none-match:")) ifNoneMatch = line;
             line = "";
         } else if (reqLine.length() > 0) { // Dòng trống = hết header
             // Không ghi log các request polling liên tục
@@ -382,7 +452,9 @@ void WebServer_Loop() {
                 Diag_Log("[HTTP] %s", reqLine.c_str());
             }
             if (tooLong) sendJSON(client, "{\"status\":\"error\",\"error\":\"Request qua dai\"}", 400);
-            else         handleRequest(client, reqLine, contentLength);
+            else if (reqLine.indexOf("/api/") != -1 || reqLine.indexOf("/favicon.ico") != -1) handleRequest(client, reqLine, contentLength);
+            // Mọi đường dẫn khác là trang của Web UI (/hardware, /update...)
+            else if (sendPage(client, ifNoneMatch)) return;
             break;
         }
     }
